@@ -53,7 +53,7 @@ export const createGreyReceivedBatch = async (req: Request, res: Response) => {
       deliveryType === "Grey Fabric Received" ? "knittingOrder" :
       null;
 
-    if (!allowedOrderType) {
+    if (!allowedOrderType || !deliveryType) {
       return res.status(400).json({
         type: "error",
         message: "This endpoint only accepts Grey Received or Grey Fabric Received.",
@@ -206,6 +206,9 @@ export const createGreyReceivedBatch = async (req: Request, res: Response) => {
 
     const identity = (value: string) => value.trim().toLowerCase();
     const firstComposition = compositions[0];
+    if (!firstComposition) {
+      return res.status(400).json({ type: "error", message: "At least one composition is required." });
+    }
     if (compositions.some((item) =>
       identity(item.composition) !== identity(firstComposition.composition) ||
       identity(item.color) !== identity(firstComposition.color)
@@ -220,7 +223,7 @@ export const createGreyReceivedBatch = async (req: Request, res: Response) => {
         toFactory,
         fromFactory,
         allocation.yarnId,
-        deliveryType
+        String(deliveryType)
       );
       return { allocation, result };
     }));
