@@ -13,6 +13,14 @@ interface GreyReceivedAllocation {
   piId?: string;
 }
 
+interface LinkedGreyDelivery {
+  yarnId: number;
+  workOrderId: number;
+  qty: number;
+  lotNo?: string;
+  piId?: string;
+}
+
 export const createGreyReceivedBatch = async (req: Request, res: Response) => {
   try {
     const userId = Number(req.user?.userId);
@@ -28,6 +36,7 @@ export const createGreyReceivedBatch = async (req: Request, res: Response) => {
       toFactory,
       deliveryQty,
       allocations,
+      linkedDelivery,
     } = req.body as {
       deliveryType?: string;
       date?: string;
@@ -36,6 +45,7 @@ export const createGreyReceivedBatch = async (req: Request, res: Response) => {
       toFactory?: string;
       deliveryQty?: number;
       allocations?: GreyReceivedAllocation[];
+      linkedDelivery?: LinkedGreyDelivery | null;
     };
 
     const allowedOrderType =
@@ -140,6 +150,60 @@ export const createGreyReceivedBatch = async (req: Request, res: Response) => {
       }
     }
 
+    let linkedComposition: {
+      id: number;
+      workOrderId: number;
+      orderType: string;
+      workOrder: { id: number; orderType: string; factoryName: string | null };
+      deliveries: { deliveryType: string | null; deliveryQty: number | null }[];
+    } | null = null;
+
+    if (linkedDelivery) {
+      const linkedYarnId = Number(linkedDelivery.yarnId);
+      const linkedWorkOrderId = Number(linkedDelivery.workOrderId);
+      const linkedQty = Number(linkedDelivery.qty);
+      if (!Number.isInteger(linkedYarnId) || linkedYarnId <= 0 ||
+          !Number.isInteger(linkedWorkOrderId) || linkedWorkOrderId <= 0 ||
+          !Number.isFinite(linkedQty) || Math.abs(linkedQty - totalQty) > 0.01) {
+        return res.status(400).json({ type: "error", message: "Invalid linked Dyeing Grey Delivery details or quantity." });
+      }
+
+      linkedComposition = await prisma.composition.findUnique({
+        where: { id: linkedYarnId },
+        select: {
+          id: true, workOrderId: true, orderType: true,
+          workOrder: { select: { id: true, orderType: true, factoryName: true } },
+          deliveries: { select: { deliveryType: true, deliveryQty: true } },
+        },
+      });
+      if (!linkedComposition || linkedComposition.workOrderId !== linkedWorkOrderId ||
+          linkedComposition.orderType !== "dyeingOrder" ||
+          linkedComposition.workOrder.orderType !== "dyeingOrder") {
+        return res.status(400).json({ type: "error", message: "Selected linked composition does not belong to a Dyeing Work Order." });
+      }
+
+      let linkedOutbound = 0;
+      let linkedReturns = 0;
+      for (const item of linkedComposition.deliveries) {
+        const type = String(item.deliveryType || "").toLowerCase();
+        const qty = Number(item.deliveryQty || 0);
+        if (type.includes("return")) linkedReturns += qty;
+        else if (type.includes("delivery") || type.includes("sent")) linkedOutbound += qty;
+      }
+      const linkedOutstanding = Math.max(0, Number((await prisma.composition.findUnique({
+        where: { id: linkedYarnId }, select: { workOrderQty: true },
+      }))?.workOrderQty || 0) + linkedReturns - linkedOutbound);
+      if (linkedQty - linkedOutstanding > 0.01) {
+        return res.status(409).json({ type: "error", message: `Linked Dyeing Grey Delivery exceeds outstanding quantity (${linkedOutstanding} kg).` });
+      }
+      const linkedValidation = await challanValidation(
+        challanNoNum, String(linkedWorkOrderId), toFactory, fromFactory, linkedYarnId, "Grey Delivery"
+      );
+      if (!linkedValidation.success) {
+        return res.status(409).json({ type: "error", message: linkedValidation.message || "Linked Grey Delivery validation failed." });
+      }
+    }
+
     const identity = (value: string) => value.trim().toLowerCase();
     const firstComposition = compositions[0];
     if (compositions.some((item) =>
@@ -195,6 +259,17 @@ export const createGreyReceivedBatch = async (req: Request, res: Response) => {
           }
         }
 
+        if (linkedDelivery) {
+          const duplicateLinked = await tx.deliveries.findFirst({
+            where: {
+              challanNo: challanNoNum, toFactory, fromFactory,
+              yarnId: Number(linkedDelivery.yarnId), deliveryType: "Grey Delivery",
+            },
+            select: { id: true },
+          });
+          if (duplicateLinked) throw new Error(`GREY_DELIVERY_DUPLICATE:${linkedDelivery.yarnId}`);
+        }
+
         const challan = await tx.challan.upsert({
         where: {
           challanNo_toFactory_fromFactory: {
@@ -229,10 +304,35 @@ export const createGreyReceivedBatch = async (req: Request, res: Response) => {
         })
       ));
 
+        if (linkedDelivery) {
+          const linkedRecord = await tx.deliveries.create({
+            data: {
+              deliveryDate,
+              deliveryMonth: deliveryDate.toLocaleString("en-US", { month: "long" }),
+              challanNo: challanNoNum,
+              challanId: challan.id,
+              deliveryQty: totalQty,
+              deliveryType: "Grey Delivery",
+              yarnId: Number(linkedDelivery.yarnId),
+              yarnCompId: Number(linkedDelivery.yarnId),
+              fromFactory,
+              toFactory,
+              createdBy: userId,
+              lotNo: String(linkedDelivery.lotNo ?? ""),
+              piId: String(linkedDelivery.piId ?? ""),
+            } satisfies Prisma.deliveriesUncheckedCreateInput,
+            select: { id: true, yarnId: true, deliveryQty: true },
+          });
+          records.push(linkedRecord);
+        }
+
         return { challanId: challan.id, records };
       }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
     } catch (transactionError) {
       const message = transactionError instanceof Error ? transactionError.message : "";
+      if (message.startsWith("GREY_DELIVERY_DUPLICATE:")) {
+        return res.status(409).json({ type: "error", message: "This challan already has a linked Grey Delivery entry for the selected Dyeing composition." });
+      }
       if (message.startsWith("GREY_RECEIVED_DUPLICATE:")) {
         return res.status(409).json({
           type: "error",
