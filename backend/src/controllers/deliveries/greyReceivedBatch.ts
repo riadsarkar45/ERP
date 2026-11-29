@@ -38,8 +38,16 @@ export const createGreyReceivedBatch = async (req: Request, res: Response) => {
       allocations?: GreyReceivedAllocation[];
     };
 
-    if (deliveryType !== "Grey Received") {
-      return res.status(400).json({ type: "error", message: "This endpoint only accepts Grey Received." });
+    const allowedOrderType =
+      deliveryType === "Grey Received" ? "dyeingOrder" :
+      deliveryType === "Grey Fabric Received" ? "knittingOrder" :
+      null;
+
+    if (!allowedOrderType) {
+      return res.status(400).json({
+        type: "error",
+        message: "This endpoint only accepts Grey Received or Grey Fabric Received.",
+      });
     }
     if (!date || !challanNo || !fromFactory || !toFactory || !Array.isArray(allocations) || allocations.length < 1) {
       return res.status(400).json({ type: "error", message: "Missing batch delivery details or allocations." });
@@ -102,8 +110,11 @@ export const createGreyReceivedBatch = async (req: Request, res: Response) => {
     for (const allocation of normalized) {
       const composition = compositionById.get(allocation.yarnId);
       if (!composition || composition.workOrderId !== allocation.workOrderId ||
-          composition.orderType !== "dyeingOrder" || composition.workOrder.orderType !== "dyeingOrder") {
-        return res.status(400).json({ type: "error", message: "An allocation does not belong to the specified dyeing work order." });
+          composition.orderType !== allowedOrderType || composition.workOrder.orderType !== allowedOrderType) {
+        return res.status(400).json({
+          type: "error",
+          message: `An allocation does not belong to the required ${allowedOrderType} work order.`,
+        });
       }
     }
 
