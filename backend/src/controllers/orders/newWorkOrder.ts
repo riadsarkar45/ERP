@@ -1,4 +1,3 @@
-
 import type { Request, Response } from "express";
 import { Prisma } from "@prisma/client";
 
@@ -101,24 +100,30 @@ type StockRequest = {
 type OrderTypeRule = {
     mode: "standard" | "yarnDyeing";
     requiredLineFields: LineField[];
+    // Only these order types check raw spinning yarn stock.
+    validateStock: boolean;
 };
 
 const ORDER_TYPE_RULES: Record<string, OrderTypeRule> = {
     knittingOrder: {
         mode: "standard",
         requiredLineFields: ["lotNo", "yarnCount", "stichLength", "machineDia"],
+        validateStock: true,
     },
     aopOrder: {
         mode: "standard",
         requiredLineFields: ["lotNo", "yarnCount"],
+        validateStock: false,
     },
     dyeingOrder: {
         mode: "standard",
         requiredLineFields: ["lotNo", "yarnCount", "stichLength"],
+        validateStock: false,
     },
     yarnDyeingOrder: {
         mode: "yarnDyeing",
         requiredLineFields: [],
+        validateStock: true,
     },
 };
 
@@ -475,6 +480,12 @@ function buildStockRequests(
         );
     }
 
+    // Stock is validated only for knitting and yarn dyeing orders.
+    // AOP and dyeing orders skip stock validation entirely.
+    if (!rule.validateStock) {
+        return [];
+    }
+
     const requests: StockRequest[] = [];
 
     for (const line of lines) {
@@ -664,7 +675,8 @@ export const createNewJob = async (
             throw new HttpError(404, "Job record not found");
         }
 
-        // Raw spinning stock requests exclude all Y/D batch lines.
+        // Stock requests are built only for knitting and yarn dyeing orders
+        // (and exclude Y/D batch lines). AOP/dyeing orders get an empty list.
         const stockRequests = buildStockRequests(
             data.lines,
             data.orderType
@@ -710,7 +722,8 @@ export const createNewJob = async (
                     data.lines
                 );
 
-                // Validate raw spinning yarn stock only for non-Y/D lines.
+                // Validate raw spinning yarn stock only when there are
+                // stock requests (knitting / yarn dyeing, non-Y/D lines).
                 if (stockRequests.length > 0) {
                     await validateAvailableStock(
                         tx,
