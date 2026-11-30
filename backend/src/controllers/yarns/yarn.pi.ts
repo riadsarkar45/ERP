@@ -5,7 +5,7 @@ import prisma from "../../database/prismaClient/prisma";
 export const insertYarnPiData = async (req: Request, res: Response) => {
     const { piNo, piDate, supplierName, lcNo, poNo, remarks, items } = req.body;
 
-    if (!piNo || !piDate || !supplierName || !lcNo || !poNo || !remarks) {
+    if (!piNo || !piDate || !supplierName || !lcNo || !poNo) {
         return res.status(400).json({ message: "All fields are required", type: "error" });
     }
 
@@ -42,7 +42,7 @@ export const insertYarnPiData = async (req: Request, res: Response) => {
                 supplierName,
                 lcNo,
                 poNo,
-                remarks,
+                remarks: remarks || null,
                 items: { create: cleanItems },
             },
             include: { items: true },

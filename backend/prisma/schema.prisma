@@ -423,6 +423,8 @@ model yarnPurchasePi {
   piNo                  String                  @unique
   lcNo                  String
   piDate                DateTime
+  isVerified            Boolean                 @default(false)
+  verifiedBy            Int                     @default(0)
   yarnPurchasePiDetails yarnPurchasePiDetails[]
 }
 
@@ -459,7 +461,8 @@ model yarnPoModel {
   piNo         String
   piDate       DateTime
   lcNo         String
-  poNo         String        @unique
+  poNo         String?
+  lcDate       DateTime      @default(now())
   supplierName String
   remarks      String
   isAuthorized Boolean       @default(false)

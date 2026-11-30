@@ -64,6 +64,10 @@ const FINISH_KEEP_FACTORIES = [
     "actl",
     "advanced",
     "mng",
+    "ADVANCED COMPOSITE",
+    "APPAREL TODAY",
+    "MANGO TEX",
+    "SM SOURCING"
     
 ];
 
