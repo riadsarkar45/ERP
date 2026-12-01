@@ -45,6 +45,9 @@ const ORDER_DELIVERY_TYPES: Record<OrderKey, string[]> = {
 /* Grouped by the "To" factory of the challan, and only the garments    */
 /* factories listed below are kept. Everything else (for example a      */
 /* dyeing -> "... AOP" factory challan) is NOT counted as finish.       */
+/*                                                                      */
+/* Detail mode: /api/mis-party-stock/finishFabric?factory=NAME          */
+/* returns every challan row of that garments factory.                  */
 /* ------------------------------------------------------------------ */
 const FINISH_KEY = "finishFabric";
 
@@ -71,8 +74,7 @@ const FINISH_KEEP_FACTORIES = [
     
 ];
 
-/* !!! EDIT THIS ONE LINE !!!
-   the column of the delivery row that holds the "To" (garments) factory name of the challan */
+/* the column of the deliveries table that holds the "To" (garments) factory name of the challan */
 const DELIVERY_TO_FACTORY_FIELD = "toFactory";
 
 const normName = (s: unknown) => String(s ?? "").toLowerCase().replace(/\s+/g, " ").trim();
@@ -89,6 +91,12 @@ const CACHE_TTL_MS = 5 * 60 * 1000;
 const round2 = (v: number) => Math.round(v * 100) / 100;
 
 const isOrderKey = (v: string): v is OrderKey => v in ORDER_DELIVERY_TYPES;
+
+/* the schema defaults many text columns to the string "NULL" -> treat it as empty */
+const clean = (v: unknown) => {
+    const s = String(v ?? "").trim();
+    return s === "" || s.toUpperCase() === "NULL" ? "" : s;
+};
 
 /* "2026-09-15" -> Date (UTC midnight) or null if invalid */
 const parseYmd = (s: unknown): Date | null => {
@@ -193,12 +201,120 @@ const loadAllMonths = async (cacheKey: string, orderTypes: string[], types: stri
 };
 
 /* ------------------------------------------------------------------ */
-/* FINISH FABRIC controller (factory wise = our garments factory)       */
+/* FINISH FABRIC - challan detail of ONE garments factory              */
+/* GET /api/mis-party-stock/finishFabric?factory=NAME&fromDate&toDate&months */
+/* Same rules as the totals (same sources, same date filter), so the   */
+/* detail rows always add up to the number shown in the table.         */
 /* ------------------------------------------------------------------ */
+const finishChallanDetail = async (
+    res: Response,
+    factory: string,
+    and: any[],
+    hasDateFilter: boolean
+) => {
+    const wanted = normName(factory);
+    if (!FINISH_KEEP_SET.has(wanted)) {
+        return res.status(400).json({ success: false, message: "Unknown garments factory" });
+    }
+
+    const finishTypes: string[] = FINISH_SOURCES.map((s) => s.deliveryType);
+    const orderTypes: string[] = FINISH_SOURCES.map((s) => s.orderType);
+    const deliveryWhere: any = { deliveryType: { in: finishTypes }, ...(hasDateFilter ? { AND: and } : {}) };
+
+    const data: any[] = await prisma.workOrder.findMany({
+        where: {
+            orderType: { in: orderTypes },
+            compositions: { some: { deliveries: { some: deliveryWhere } } },
+        } as any,
+        select: {
+            orderType: true,
+            workOrderNo: true,
+            jobNo: true,
+            styleNo: true,
+            factoryName: true,
+            compositions: {
+                select: {
+                    color: true,
+                    composition: true,
+                    lotNo: true,
+                    deliveries: {
+                        where: deliveryWhere,
+                        select: {
+                            id: true,
+                            challanNo: true,
+                            deliveryDate: true,
+                            deliveryQty: true,
+                            deliveryType: true,
+                            toFactory: true,
+                            fromFactory: true,
+                            lotNo: true,
+                            batchNo: true,
+                            deliveryStatus: true,
+                        },
+                    },
+                },
+            },
+        },
+    } as any);
+
+    const rows: Record<string, any>[] = [];
+
+    for (const wo of data) {
+        for (const comp of wo.compositions) {
+            for (const d of comp.deliveries) {
+                const src = FINISH_SOURCES.find(
+                    (s) => s.orderType === wo.orderType && s.deliveryType === String(d.deliveryType)
+                );
+                if (!src) continue;
+                if (normName(d[DELIVERY_TO_FACTORY_FIELD]) !== wanted) continue;
+
+                rows.push({
+                    id: d.id,
+                    deliveryDate: d.deliveryDate ? new Date(d.deliveryDate).toISOString() : null,
+                    challanNo: d.challanNo,
+                    source: src.label,
+                    fromFactory: clean(d.fromFactory) || clean(wo.factoryName),
+                    toFactory: clean(d.toFactory),
+                    workOrderNo: clean(wo.workOrderNo),
+                    jobNo: clean(wo.jobNo),
+                    styleNo: clean(wo.styleNo),
+                    color: clean(comp.color),
+                    composition: clean(comp.composition),
+                    lotNo: clean(d.lotNo) || clean(comp.lotNo),
+                    batchNo: clean(d.batchNo),
+                    deliveryStatus: clean(d.deliveryStatus),
+                    deliveryQty: Number(d.deliveryQty) || 0,
+                });
+            }
+        }
+    }
+
+    /* oldest first, then challan no */
+    rows.sort(
+        (a, b) =>
+            String(a.deliveryDate ?? "").localeCompare(String(b.deliveryDate ?? "")) ||
+            (Number(a.challanNo) || 0) - (Number(b.challanNo) || 0)
+    );
+
+    const totalQty = round2(rows.reduce((s, r) => s + (Number(r.deliveryQty) || 0), 0));
+
+    return res.status(200).json({
+        success: true,
+        factoryName: factory,
+        count: rows.length,
+        totalQty,
+        data: rows,
+    });
+};
+
 const finishFabricStock = async (req: Request, res: Response) => {
     const parsed = parseFilters(req);
     if (!parsed.ok) return res.status(400).json({ success: false, message: parsed.message });
     const { and, hasDateFilter } = parsed;
+
+    /* detail mode: one factory, challan wise */
+    const factoryParam = typeof req.query.factory === "string" ? req.query.factory.trim() : "";
+    if (factoryParam) return finishChallanDetail(res, factoryParam, and, hasDateFilter);
 
     const finishTypes: string[] = FINISH_SOURCES.map((s) => s.deliveryType);
     const orderTypes: string[] = FINISH_SOURCES.map((s) => s.orderType);
