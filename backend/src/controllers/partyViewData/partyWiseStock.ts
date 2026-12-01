@@ -17,13 +17,12 @@ interface FactoryStockResponse {
 }
 
 interface MonthOption {
-    key: string; // "2026-09"
-    label: string; // "Sep'26"
+    key: string;
+    label: string;
 }
 
 /* ------------------------------------------------------------------ */
 /* Config                                                              */
-/* The route param equals WorkOrder.orderType in the database.         */
 /* ------------------------------------------------------------------ */
 const ORDER_DELIVERY_TYPES: Record<OrderKey, string[]> = {
     knittingOrder: ["Yarn Delivery", "Yarn Return", "Grey Fabric Received"],
@@ -37,45 +36,20 @@ const ORDER_DELIVERY_TYPES: Record<OrderKey, string[]> = {
     ],
 };
 
-/* ------------------------------------------------------------------ */
-/* FINISH FABRIC (factory wise) - route: /api/mis-party-stock/finishFabric */
-/* Finish fabric received INTO our garments factories.                  */
-/*  - Dyeing "Finish Received"       (work order type dyeingOrder)      */
-/*  - AOP "AOP Finish Fabric Rcvd"   (work order type aopOrder)         */
-/* Grouped by the "To" factory of the challan, and only the garments    */
-/* factories listed below are kept. Everything else (for example a      */
-/* dyeing -> "... AOP" factory challan) is NOT counted as finish.       */
-/*                                                                      */
-/* Detail mode: /api/mis-party-stock/finishFabric?factory=NAME          */
-/* returns every challan row of that garments factory.                  */
-/* ------------------------------------------------------------------ */
 const FINISH_KEY = "finishFabric";
-
 const FINISH_SOURCES = [
     { orderType: "dyeingOrder", deliveryType: "Finish Received", label: "Dyeing Finish Received" },
     { orderType: "aopOrder", deliveryType: "AOP Finish Fabric Rcvd", label: "AOP Finish Received" },
 ] as const;
 
 const FINISH_KEEP_FACTORIES = [
-    "sm",
-    "sm sourcing",
-    "apparel today",
-    "apparel",
-    "atl",
-    "mango",
-    "mango tex",
-    "actl",
-    "advanced",
-    "mng",
-    "ADVANCED COMPOSITE",
-    "APPAREL TODAY",
-    "MANGO TEX",
-    "SM SOURCING"
-    
+    "sm", "sm sourcing", "apparel today", "apparel", "atl", "mango", "mango tex",
+    "actl", "advanced", "mng", "ADVANCED COMPOSITE", "APPAREL TODAY", "MANGO TEX", "SM SOURCING",
 ];
 
-/* the column of the deliveries table that holds the "To" (garments) factory name of the challan */
 const DELIVERY_TO_FACTORY_FIELD = "toFactory";
+const UNKNOWN_BUYER = "Unknown Buyer";
+const UNKNOWN_JOB = "Unknown Job";
 
 const normName = (s: unknown) => String(s ?? "").toLowerCase().replace(/\s+/g, " ").trim();
 const FINISH_KEEP_SET = new Set(FINISH_KEEP_FACTORIES.map(normName));
@@ -89,16 +63,12 @@ const CACHE_TTL_MS = 5 * 60 * 1000;
 /* Helpers                                                             */
 /* ------------------------------------------------------------------ */
 const round2 = (v: number) => Math.round(v * 100) / 100;
-
 const isOrderKey = (v: string): v is OrderKey => v in ORDER_DELIVERY_TYPES;
-
-/* the schema defaults many text columns to the string "NULL" -> treat it as empty */
 const clean = (v: unknown) => {
     const s = String(v ?? "").trim();
     return s === "" || s.toUpperCase() === "NULL" ? "" : s;
 };
 
-/* "2026-09-15" -> Date (UTC midnight) or null if invalid */
 const parseYmd = (s: unknown): Date | null => {
     if (typeof s !== "string" || !DATE_RE.test(s)) return null;
     const d = new Date(`${s}T00:00:00.000Z`);
@@ -106,24 +76,16 @@ const parseYmd = (s: unknown): Date | null => {
 };
 
 const addDays = (d: Date, n: number) => new Date(d.getTime() + n * 86400000);
-
-const monthKeyOf = (d: Date) =>
-    `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
-
+const monthKeyOf = (d: Date) => `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
 const toMonthOption = (key: string): MonthOption => {
     const [y, m] = key.split("-");
     return { key, label: `${MON[Number(m) - 1]}'${y!.slice(2)}` };
 };
-
 const monthsFromSet = (set: Set<string>): MonthOption[] =>
-    Array.from(set)
-        .sort((a, b) => b.localeCompare(a)) // newest first
-        .map(toMonthOption);
+    Array.from(set).sort((a, b) => b.localeCompare(a)).map(toMonthOption);
 
-/* months picker list, cached 5 minutes per tab */
 const monthsCache = new Map<string, { at: number; list: MonthOption[] }>();
 
-/* validates fromDate / toDate / months and builds the DB-side date filter */
 type Parsed =
     | { ok: false; message: string }
     | { ok: true; and: any[]; hasDateFilter: boolean };
@@ -141,15 +103,15 @@ const parseFilters = (req: Request): Parsed => {
     if (fromDate && toDate && fromDate > toDate) return { ok: false, message: "fromDate is after toDate" };
 
     const monthKeys = (typeof monthsRaw === "string" ? monthsRaw.split(",") : [])
-        .map((m) => m.trim())
-        .filter(Boolean);
+        .map((m) => m.trim()).filter(Boolean);
+
     if (monthKeys.some((m) => !MONTH_RE.test(m))) {
         return { ok: false, message: "months must be YYYY-MM,YYYY-MM" };
     }
 
     const and: any[] = [];
     if (fromDate) and.push({ deliveryDate: { gte: fromDate } });
-    if (toDate) and.push({ deliveryDate: { lt: addDays(toDate, 1) } }); // toDate inclusive
+    if (toDate) and.push({ deliveryDate: { lt: addDays(toDate, 1) } });
     if (monthKeys.length) {
         and.push({
             OR: monthKeys.map((k) => {
@@ -157,7 +119,7 @@ const parseFilters = (req: Request): Parsed => {
                 return {
                     deliveryDate: {
                         gte: new Date(Date.UTC(y!, m! - 1, 1)),
-                        lt: new Date(Date.UTC(y!, m, 1)),
+                        lt: new Date(Date.UTC(y!, m!, 1)),
                     },
                 };
             }),
@@ -166,7 +128,6 @@ const parseFilters = (req: Request): Parsed => {
     return { ok: true, and, hasDateFilter: and.length > 0 };
 };
 
-/* months list when a date filter is active (the filtered pass only saw part of the data) */
 const loadAllMonths = async (cacheKey: string, orderTypes: string[], types: string[]) => {
     const cached = monthsCache.get(cacheKey);
     if (cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.list;
@@ -201,55 +162,67 @@ const loadAllMonths = async (cacheKey: string, orderTypes: string[], types: stri
 };
 
 /* ------------------------------------------------------------------ */
-/* FINISH FABRIC - challan detail of ONE garments factory              */
-/* GET /api/mis-party-stock/finishFabric?factory=NAME&fromDate&toDate&months */
-/* Same rules as the totals (same sources, same date filter), so the   */
-/* detail rows always add up to the number shown in the table.         */
+/* Existing Logic                                                      */
 /* ------------------------------------------------------------------ */
-const finishChallanDetail = async (
+type DrillLevel = "buyer" | "job" | "color";
+
+interface DrillRow {
+    name: string;
+    color: string;
+    composition: string;
+    styleNo: string;
+    dyeingFinish: number;
+    aopFinish: number;
+    totalFinish: number;
+    styles: Set<string>;
+}
+
+const finishBreakdown = async (
     res: Response,
     factory: string,
+    buyer: string,
+    job: string,
     and: any[],
     hasDateFilter: boolean
 ) => {
-    const wanted = normName(factory);
-    if (!FINISH_KEEP_SET.has(wanted)) {
+    const wantedFactory = normName(factory);
+    if (!FINISH_KEEP_SET.has(wantedFactory)) {
         return res.status(400).json({ success: false, message: "Unknown garments factory" });
     }
+    if (job && !buyer) {
+        return res.status(400).json({ success: false, message: "buyer is required when job is given" });
+    }
+
+    const level: DrillLevel = job ? "color" : buyer ? "job" : "buyer";
+    const wantedBuyer = normName(buyer);
 
     const finishTypes: string[] = FINISH_SOURCES.map((s) => s.deliveryType);
     const orderTypes: string[] = FINISH_SOURCES.map((s) => s.orderType);
     const deliveryWhere: any = { deliveryType: { in: finishTypes }, ...(hasDateFilter ? { AND: and } : {}) };
 
+    const woWhere: any = {
+        orderType: { in: orderTypes },
+        compositions: { some: { deliveries: { some: deliveryWhere } } },
+    };
+    if (job && job !== UNKNOWN_JOB) woWhere.jobNo = job;
+
     const data: any[] = await prisma.workOrder.findMany({
-        where: {
-            orderType: { in: orderTypes },
-            compositions: { some: { deliveries: { some: deliveryWhere } } },
-        } as any,
+        where: woWhere,
         select: {
             orderType: true,
-            workOrderNo: true,
             jobNo: true,
             styleNo: true,
-            factoryName: true,
+            styleRequirement: { select: { buyerName: true } },
             compositions: {
                 select: {
                     color: true,
                     composition: true,
-                    lotNo: true,
                     deliveries: {
                         where: deliveryWhere,
                         select: {
-                            id: true,
-                            challanNo: true,
-                            deliveryDate: true,
-                            deliveryQty: true,
                             deliveryType: true,
-                            toFactory: true,
-                            fromFactory: true,
-                            lotNo: true,
-                            batchNo: true,
-                            deliveryStatus: true,
+                            deliveryQty: true,
+                            [DELIVERY_TO_FACTORY_FIELD]: true,
                         },
                     },
                 },
@@ -257,53 +230,77 @@ const finishChallanDetail = async (
         },
     } as any);
 
-    const rows: Record<string, any>[] = [];
+    const groups = new Map<string, DrillRow>();
 
     for (const wo of data) {
+        const buyerName = clean(wo.styleRequirement?.buyerName) || UNKNOWN_BUYER;
+        const jobNo = clean(wo.jobNo) || UNKNOWN_JOB;
+
+        if (level !== "buyer" && normName(buyerName) !== wantedBuyer) continue;
+        if (level === "color" && normName(jobNo) !== normName(job)) continue;
+
         for (const comp of wo.compositions) {
+            const color = clean(comp.color) || "-";
+            const composition = clean(comp.composition) || "-";
+
             for (const d of comp.deliveries) {
                 const src = FINISH_SOURCES.find(
                     (s) => s.orderType === wo.orderType && s.deliveryType === String(d.deliveryType)
                 );
                 if (!src) continue;
-                if (normName(d[DELIVERY_TO_FACTORY_FIELD]) !== wanted) continue;
+                if (normName(d[DELIVERY_TO_FACTORY_FIELD]) !== wantedFactory) continue;
 
-                rows.push({
-                    id: d.id,
-                    deliveryDate: d.deliveryDate ? new Date(d.deliveryDate).toISOString() : null,
-                    challanNo: d.challanNo,
-                    source: src.label,
-                    fromFactory: clean(d.fromFactory) || clean(wo.factoryName),
-                    toFactory: clean(d.toFactory),
-                    workOrderNo: clean(wo.workOrderNo),
-                    jobNo: clean(wo.jobNo),
-                    styleNo: clean(wo.styleNo),
-                    color: clean(comp.color),
-                    composition: clean(comp.composition),
-                    lotNo: clean(d.lotNo) || clean(comp.lotNo),
-                    batchNo: clean(d.batchNo),
-                    deliveryStatus: clean(d.deliveryStatus),
-                    deliveryQty: Number(d.deliveryQty) || 0,
-                });
+                let key: string;
+                let name: string;
+                if (level === "buyer") {
+                    key = normName(buyerName);
+                    name = buyerName;
+                } else if (level === "job") {
+                    key = normName(jobNo);
+                    name = jobNo;
+                } else {
+                    key = `${normName(color)}|${normName(composition)}`;
+                    name = color;
+                }
+
+                let g = groups.get(key);
+                if (!g) {
+                    g = {
+                        name, color, composition, styleNo: "",
+                        dyeingFinish: 0, aopFinish: 0, totalFinish: 0, styles: new Set(),
+                    };
+                    groups.set(key, g);
+                }
+                const qty = Number(d.deliveryQty) || 0;
+                if (src.orderType === "dyeingOrder") g.dyeingFinish += qty;
+                else g.aopFinish += qty;
+                g.totalFinish += qty;
+
+                const style = clean(wo.styleNo);
+                if (style) g.styles.add(style);
             }
         }
     }
 
-    /* oldest first, then challan no */
-    rows.sort(
-        (a, b) =>
-            String(a.deliveryDate ?? "").localeCompare(String(b.deliveryDate ?? "")) ||
-            (Number(a.challanNo) || 0) - (Number(b.challanNo) || 0)
-    );
+    const rows = Array.from(groups.values())
+        .map((g) => ({
+            name: g.name, color: g.color, composition: g.composition,
+            styleNo: Array.from(g.styles).join(", "),
+            dyeingFinish: round2(g.dyeingFinish),
+            aopFinish: round2(g.aopFinish),
+            totalFinish: round2(g.dyeingFinish + g.aopFinish),
+        }))
+        .sort((a, b) => a.name.localeCompare(b.name) || a.composition.localeCompare(b.composition));
 
-    const totalQty = round2(rows.reduce((s, r) => s + (Number(r.deliveryQty) || 0), 0));
+    const totals = {
+        dyeingFinish: round2(rows.reduce((s, r) => s + r.dyeingFinish, 0)),
+        aopFinish: round2(rows.reduce((s, r) => s + r.aopFinish, 0)),
+        totalFinish: round2(rows.reduce((s, r) => s + r.totalFinish, 0)),
+    };
 
     return res.status(200).json({
-        success: true,
-        factoryName: factory,
-        count: rows.length,
-        totalQty,
-        data: rows,
+        success: true, level, factoryName: factory, buyer: buyer || null, job: job || null,
+        count: rows.length, totals, data: rows,
     });
 };
 
@@ -312,9 +309,11 @@ const finishFabricStock = async (req: Request, res: Response) => {
     if (!parsed.ok) return res.status(400).json({ success: false, message: parsed.message });
     const { and, hasDateFilter } = parsed;
 
-    /* detail mode: one factory, challan wise */
-    const factoryParam = typeof req.query.factory === "string" ? req.query.factory.trim() : "";
-    if (factoryParam) return finishChallanDetail(res, factoryParam, and, hasDateFilter);
+    const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+    const factoryParam = str(req.query.factory);
+    if (factoryParam) {
+        return finishBreakdown(res, factoryParam, str(req.query.buyer), str(req.query.job), and, hasDateFilter);
+    }
 
     const finishTypes: string[] = FINISH_SOURCES.map((s) => s.deliveryType);
     const orderTypes: string[] = FINISH_SOURCES.map((s) => s.orderType);
@@ -349,7 +348,6 @@ const finishFabricStock = async (req: Request, res: Response) => {
     for (const wo of data) {
         for (const comp of wo.compositions) {
             for (const d of comp.deliveries) {
-                /* count a delivery only for its own order type (Yarn Dyeing also has "Finish Received") */
                 const src = FINISH_SOURCES.find(
                     (s) => s.orderType === wo.orderType && s.deliveryType === String(d.deliveryType)
                 );
@@ -357,7 +355,6 @@ const finishFabricStock = async (req: Request, res: Response) => {
 
                 if (d.deliveryDate) monthSet.add(monthKeyOf(new Date(d.deliveryDate)));
 
-                /* the "To" factory of the challan must be one of our garments factories */
                 const toName = String(d[DELIVERY_TO_FACTORY_FIELD] ?? "").trim();
                 const fKey = normName(toName);
                 if (!FINISH_KEEP_SET.has(fKey)) continue;
@@ -394,12 +391,166 @@ const finishFabricStock = async (req: Request, res: Response) => {
 };
 
 /* ------------------------------------------------------------------ */
-/* Controller                                                          */
-/* GET /api/mis-party-stock/:orderType?fromDate&toDate&months          */
+/* FACTORY PIVOT DATA SOURCE                                           */
+/* ------------------------------------------------------------------ */
+export const getFactoryPivotData = async (req: Request, res: Response) => {
+    try {
+        const rawFactory = req.query.factory as string;
+        // Accept orderType to prioritize Work Order factoryName
+        const rawOrderType = req.query.orderType as string;
+
+        if (!rawFactory) {
+            return res.status(400).json({ success: false, message: "Factory name is required" });
+        }
+
+        const normalizedFactory = rawFactory.trim();
+        const isValidOrderType = rawOrderType && isOrderKey(rawOrderType);
+
+        // Exact (case-insensitive) factory match, replaces all former `contains`
+        const factoryEq = { equals: normalizedFactory, mode: "insensitive" as const };
+
+        const parsed = parseFilters(req);
+        if (!parsed.ok) return res.status(400).json({ success: false, message: parsed.message });
+        const { and, hasDateFilter } = parsed;
+
+        // Define delivery types by category
+        const STOCK_RECEIPT_TYPES = [
+            "Grey Received", "Finish Received", "AOP Finish Fabric Rcvd",
+            "Received From Aop", "Grey Fabric Received",
+        ];
+
+        const DYEING_ORDER_TYPES = ORDER_DELIVERY_TYPES.dyeingOrder;
+        const AOP_ORDER_TYPES = ORDER_DELIVERY_TYPES.aopOrder;
+        const YARN_DYE_ORDER_TYPES = ORDER_DELIVERY_TYPES.yarnDyeingOrder;
+
+        const ALL_DELIVERY_TYPES = [
+            ...STOCK_RECEIPT_TYPES, ...DYEING_ORDER_TYPES, ...AOP_ORDER_TYPES, ...YARN_DYE_ORDER_TYPES,
+            "Yarn Delivery", "Yarn Return", "Sent For Aop", "Return From Aop",
+            "Yarn Delivery For Yarn Dye", "Yarn Return From Yarn Dye", "Yarn Received From Yarn Dye",
+        ];
+
+        // Build dynamic where clause based on context
+        let deliveryWhere: any = {
+            deliveryType: { in: ALL_DELIVERY_TYPES },
+            ...(hasDateFilter ? { AND: and } : {}),
+        };
+
+        if (isValidOrderType) {
+            // Coming from Knitting/Dyeing/AOP/YD tab:
+            // filter deliveries strictly by that process type's delivery types
+            const specificTypes = ORDER_DELIVERY_TYPES[rawOrderType as OrderKey];
+            deliveryWhere.deliveryType = { in: specificTypes };
+        } else {
+            // Original logic for Finish Fabric / Stock tabs
+            deliveryWhere.OR = [
+                {
+                    AND: [
+                        { deliveryType: { in: STOCK_RECEIPT_TYPES } },
+                        { toFactory: factoryEq },
+                    ],
+                },
+                {
+                    AND: [
+                        { deliveryType: { in: [...DYEING_ORDER_TYPES, ...AOP_ORDER_TYPES, ...YARN_DYE_ORDER_TYPES] } },
+                        { toFactory: factoryEq },
+                    ],
+                },
+                {
+                    AND: [
+                        { deliveryType: { notIn: [...STOCK_RECEIPT_TYPES, ...DYEING_ORDER_TYPES, ...AOP_ORDER_TYPES, ...YARN_DYE_ORDER_TYPES] } },
+                        {
+                            OR: [
+                                { toFactory: factoryEq },
+                                { fromFactory: factoryEq },
+                            ],
+                        },
+                    ],
+                },
+            ];
+        }
+
+        // Main Query
+        const deliveries = await prisma.deliveries.findMany({
+            where: {
+                ...deliveryWhere,
+                // If a specific order type is selected, ensure the parent Work Order matches the factory
+                ...(isValidOrderType ? {
+                    composition: {
+                        workOrder: {
+                            factoryName: factoryEq,
+                            orderType: rawOrderType, // Double check the WO type matches
+                        },
+                    },
+                } : {
+                    // Fallback for non-specific tabs: match delivery factories directly
+                    OR: [
+                        { toFactory: factoryEq },
+                        { fromFactory: factoryEq },
+                    ],
+                }),
+            },
+            select: {
+                id: true, challanNo: true, deliveryDate: true, deliveryMonth: true,
+                deliveryType: true, deliveryQty: true, toFactory: true, fromFactory: true, batchNo: true,
+                composition: {
+                    select: {
+                        id: true, color: true, composition: true, lotNo: true, yarnCount: true,
+                        machineDia: true, orderQty: true, workOrderQty: true,
+                        workOrder: {
+                            select: {
+                                id: true, workOrderNo: true, orderType: true, jobNo: true,
+                                styleNo: true, factoryName: true,
+                                styleRequirement: { select: { buyerName: true, poNo: true } },
+                            },
+                        },
+                    },
+                },
+            },
+            orderBy: { deliveryDate: "desc" },
+        });
+
+        console.log(`🔍 Found ${deliveries.length} deliveries for factory: "${normalizedFactory}" (${rawOrderType || "all"})`);
+
+        const flatData: any[] = [];
+
+        for (const del of deliveries) {
+            const comp = del.composition;
+            const wo = comp?.workOrder;
+            const sr = wo?.styleRequirement;
+
+            flatData.push({
+                _ids: { sr: wo?.id ?? null, row: comp?.id ?? null, comp: comp?.id ?? null, wo: wo?.id ?? null, del: del.id },
+                challanNo: del.challanNo || "-", deliveryDate: del.deliveryDate, deliveryMonth: del.deliveryMonth || "N/A",
+                workOrderNo: wo?.workOrderNo || "-", orderType: wo?.orderType || "-", jobNo: wo?.jobNo || "-",
+                styleNo: wo?.styleNo || "-", buyerName: sr?.buyerName || "Unknown Buyer", poNo: sr?.poNo || "-",
+                factoryName: wo?.factoryName || del.toFactory || del.fromFactory || "-",
+                toFactory: del.toFactory || "-", fromFactory: del.fromFactory || "-",
+                color: comp?.color || "-", composition: comp?.composition || "-", lotNo: comp?.lotNo || "-",
+                yarnCount: comp?.yarnCount || "-", machineDia: comp?.machineDia || "-",
+                deliveryType: del.deliveryType, batchNo: del.batchNo || "-",
+                deliveryQty: Number(del.deliveryQty) || 0,
+                workOrderQty: Number(comp?.workOrderQty) || 0,
+                orderQty: Number(comp?.orderQty) || 0,
+            });
+        }
+
+        console.log(`✅ Returning ${flatData.length} pivot records`);
+        return res.status(200).json({ success: true, count: flatData.length, data: flatData });
+
+    } catch (error) {
+        console.error("❌ Error in getFactoryPivotData:", error);
+        return res.status(500).json({
+            success: false, message: "Internal Server Error",
+            error: error instanceof Error ? error.message : "Unknown error",
+        });
+    }
+};
+
+/* ------------------------------------------------------------------ */
+/* Main Controller                                                     */
 /* ------------------------------------------------------------------ */
 export const partyWiseStock = async (req: Request, res: Response) => {
     try {
-        /* ---------- 1. validate input ---------- */
         const orderType = String(req.params.orderType || "");
 
         if (orderType === FINISH_KEY) return await finishFabricStock(req, res);
@@ -415,14 +566,12 @@ export const partyWiseStock = async (req: Request, res: Response) => {
         if (!parsed.ok) return res.status(400).json({ success: false, message: parsed.message });
         const { and, hasDateFilter } = parsed;
 
-        /* ---------- 2. DB-side filter ---------- */
         const types = ORDER_DELIVERY_TYPES[orderType];
         const deliveryWhere: any = { deliveryType: { in: types }, ...(hasDateFilter ? { AND: and } : {}) };
 
-        /* ---------- 3. one lean query: work orders of THIS tab only ---------- */
         const data = await prisma.workOrder.findMany({
             where: {
-                orderType, // knittingOrder / dyeingOrder / aopOrder / yarnDyeingOrder
+                orderType,
                 compositions: { some: { deliveries: { some: deliveryWhere } } },
             },
             select: {
@@ -442,13 +591,12 @@ export const partyWiseStock = async (req: Request, res: Response) => {
             },
         });
 
-        /* ---------- 4. aggregate in O(n) with Maps ---------- */
         const factories = new Map<string, { factoryName: string; totals: Map<string, number> }>();
         const monthSet = new Set<string>();
 
         for (const wo of data) {
             const factoryName = (wo.factoryName || "").trim() || "Unknown Factory";
-            const fKey = factoryName.toLowerCase(); // merges " SHISHIR DYEING" + "SHISHIR DYEING"
+            const fKey = factoryName.toLowerCase();
 
             let entry = factories.get(fKey);
             if (!entry) {
@@ -477,7 +625,6 @@ export const partyWiseStock = async (req: Request, res: Response) => {
             }))
             .sort((a, b) => a.factoryName.localeCompare(b.factoryName));
 
-        /* ---------- 5. months list for the picker ---------- */
         let months: MonthOption[];
         if (!hasDateFilter) {
             months = monthsFromSet(monthSet);
@@ -486,7 +633,6 @@ export const partyWiseStock = async (req: Request, res: Response) => {
             months = await loadAllMonths(orderType, [orderType], types);
         }
 
-        /* ---------- 6. respond ---------- */
         return res.status(200).json({
             success: true,
             count: result.length,

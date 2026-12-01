@@ -49,7 +49,7 @@ import { deleteContractualJobs } from "../controllers/contractualJob/deleteContr
 import { assetItems } from "../controllers/fix-assets/asset.items";
 import { cancelWorkOrder, getWorkOrderForCancellation } from "../controllers/orders/cancel.work.order/cancel.work.order";
 import { searchJobForWorkOrder } from "../controllers/orders/searchJobForWorkOrder/search";
-import { partyWiseStock } from "../controllers/partyViewData/partyWiseStock";
+import { getFactoryPivotData, partyWiseStock } from "../controllers/partyViewData/partyWiseStock";
 import { quarterlyDetail, quarterlyMonths, quarterlySummary } from "../controllers/quaterly.balances/quaterlyBalance";
 import { verifyChallanQty } from "../controllers/movements/verify.challan.qty";
 import { stockStatus, yarnStockTable } from "../controllers/yarns/stock.status";
@@ -306,12 +306,15 @@ getRouters.get(
   authenticate,
   searchJobForWorkOrder
 );
+
+
+getRouters.get("/mis-party-stock/factory-pivot-data", getFactoryPivotData);
+
 getRouters.get(
   "/mis-party-stock/:orderType",
   responseTimeMonitor,
   partyWiseStock
 );
-
 getRouters.get(
   "/movement/:orderType/:deliveryStatus", responseTimeMonitor, authenticate, authorize("factoryChallanVerificationQcReceive", [
     "verifyChallanQty"
