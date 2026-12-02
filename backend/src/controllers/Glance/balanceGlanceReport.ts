@@ -16,10 +16,12 @@ interface CompositionRow {
     styleRequirementRow?: StyleRequirementRow | null;
     deliveries: DeliveryRow[];
 }
-interface WorkOrderRow { id: number; factoryName: string; jobNo: string; compositions: CompositionRow[]; }
+// ✅ orderType added
+interface WorkOrderRow { id: number; factoryName: string; jobNo: string; orderType: string; compositions: CompositionRow[]; }
 type DeliveryTypeTotals = Record<string, number>;
 interface FactoryRow {
     factoryName: string;
+    orderType: string; // ✅ knittingOrder | dyeingOrder | aopOrder | yarnDyeingOrder
     workOrderQty: number;
     yarnReqQty: number;
     deliveryTypeTotals: DeliveryTypeTotals;
@@ -100,10 +102,19 @@ function processWorkOrders(
             };
             jobMap.set(wo.jobNo, job);
         }
-        const rowKey = `${wo.jobNo}::${wo.factoryName}`;
+
+        // ✅ orderType is part of the key: the same factory under knitting and dyeing stays as 2 rows
+        const orderType = wo.orderType || "";
+        const rowKey = `${wo.jobNo}::${orderType}::${wo.factoryName}`;
         let factoryRow = factoryRowMap.get(rowKey);
         if (!factoryRow) {
-            factoryRow = { factoryName: wo.factoryName, workOrderQty: 0, yarnReqQty: 0, deliveryTypeTotals: {} };
+            factoryRow = {
+                factoryName: wo.factoryName,
+                orderType, // ✅
+                workOrderQty: 0,
+                yarnReqQty: 0,
+                deliveryTypeTotals: {},
+            };
             factoryRowMap.set(rowKey, factoryRow);
             job.dyeingRows.push(factoryRow);
         }
@@ -205,6 +216,7 @@ export const balanceGlanceReport = async (req: Request, res: Response) => {
             where: { isCancelled: false, jobNo: { in: pageJobNos } },
             select: {
                 id: true, factoryName: true, jobNo: true,
+                orderType: true, // ✅ NEW
                 compositions: {
                     select: {
                         workOrderQty: true,
