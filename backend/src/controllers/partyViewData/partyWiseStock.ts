@@ -69,6 +69,15 @@ const clean = (v: unknown) => {
     return s === "" || s.toUpperCase() === "NULL" ? "" : s;
 };
 
+/* "9", "9.00", "9%", "9.00 %", " 9,00% " -> number ; "NULL", "" or no digits -> null
+   Everything except digits, a decimal point and a minus sign is ignored. */
+const parseLossPercent = (v: unknown): number | null => {
+    const s = String(v ?? "").replace(/,/g, ".").replace(/[^0-9.\-]/g, "");
+    if (!s) return null;
+    const n = Number(s);
+    return Number.isFinite(n) ? n : null;
+};
+
 const parseYmd = (s: unknown): Date | null => {
     if (typeof s !== "string" || !DATE_RE.test(s)) return null;
     const d = new Date(`${s}T00:00:00.000Z`);
@@ -406,7 +415,7 @@ export const getFactoryPivotData = async (req: Request, res: Response) => {
         const normalizedFactory = rawFactory.trim();
         const isValidOrderType = rawOrderType && isOrderKey(rawOrderType);
 
-        // Exact (case-insensitive) factory match, replaces all former `contains`
+        // Exact (case-insensitive) factory match
         const factoryEq = { equals: normalizedFactory, mode: "insensitive" as const };
 
         const parsed = parseFilters(req);
@@ -496,11 +505,20 @@ export const getFactoryPivotData = async (req: Request, res: Response) => {
                     select: {
                         id: true, color: true, composition: true, lotNo: true, yarnCount: true,
                         machineDia: true, orderQty: true, workOrderQty: true,
+                        // style requirement row: finish required, additional and process loss all live here
+                        styleRequirementRow: {
+                            select: {
+                                id: true,
+                                additional: true,
+                                finishRequiredQty: true,
+                                processLoss: true,
+                            },
+                        },
                         workOrder: {
                             select: {
                                 id: true, workOrderNo: true, orderType: true, jobNo: true,
                                 styleNo: true, factoryName: true,
-                                styleRequirement: { select: { buyerName: true, poNo: true } },
+                                styleRequirement: { select: { id: true, buyerName: true, poNo: true } },
                             },
                         },
                     },
@@ -517,9 +535,29 @@ export const getFactoryPivotData = async (req: Request, res: Response) => {
             const comp = del.composition;
             const wo = comp?.workOrder;
             const sr = wo?.styleRequirement;
+            const row = comp?.styleRequirementRow;
+
+            // Style requirement row quantities. null = this delivery has no style row,
+            // so the pivot ignores it (instead of counting a fake 0).
+            const finishRequiredQty = row ? Number(row.finishRequiredQty) || 0 : null;
+            const additionalQty = row ? Number(row.additional) || 0 : null; // 0 when the job has no additional
+            const processLoss = row ? parseLossPercent(row.processLoss) : null; // percent, e.g. 9 = 9%
+
+            // Yarn Required Qty = (Finish Required Qty + Additional) x (1 + Process Loss %)
+            // e.g. (14,408 + 0) x 1.09 = 15,704.72
+            const yarnRequiredQty =
+                row === null || row === undefined
+                    ? null
+                    : round2(((finishRequiredQty ?? 0) + (additionalQty ?? 0)) * (1 + (processLoss ?? 0) / 100));
 
             flatData.push({
-                _ids: { sr: wo?.id ?? null, row: comp?.id ?? null, comp: comp?.id ?? null, wo: wo?.id ?? null, del: del.id },
+                _ids: {
+                    sr: sr?.id ?? null,
+                    row: row?.id ?? null, // style requirement row id
+                    comp: comp?.id ?? null,
+                    wo: wo?.id ?? null,
+                    del: del.id,
+                },
                 challanNo: del.challanNo || "-", deliveryDate: del.deliveryDate, deliveryMonth: del.deliveryMonth || "N/A",
                 workOrderNo: wo?.workOrderNo || "-", orderType: wo?.orderType || "-", jobNo: wo?.jobNo || "-",
                 styleNo: wo?.styleNo || "-", buyerName: sr?.buyerName || "Unknown Buyer", poNo: sr?.poNo || "-",
@@ -531,6 +569,11 @@ export const getFactoryPivotData = async (req: Request, res: Response) => {
                 deliveryQty: Number(del.deliveryQty) || 0,
                 workOrderQty: Number(comp?.workOrderQty) || 0,
                 orderQty: Number(comp?.orderQty) || 0,
+
+                additionalQty,
+                finishRequiredQty,
+                processLoss,
+                yarnRequiredQty,
             });
         }
 
