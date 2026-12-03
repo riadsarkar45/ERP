@@ -168,6 +168,7 @@ export const searchChallans = async (req: Request, res: Response) => {
                 color: true,
                 id: true,
                 workOrderQty: true,
+                unitePrice: true,
                 workOrder: {
                     select: { jobNo: true },
                 },
