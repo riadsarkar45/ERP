@@ -334,9 +334,9 @@ getRouters.get(
 getRouters.get('/yarn-stock/table', yarnStockTable)
 
 
-getRouters.get("/quarterly-balance/:orderType/months", /* same middleware */ quarterlyMonths);
-getRouters.get("/quarterly-balance/:orderType/summary", /* same middleware */ quarterlySummary);
-getRouters.get("/quarterly-balance/:orderType/detail", /* same middleware */ quarterlyDetail);
+getRouters.get("/quarterly-balance/:orderType/months", quarterlyMonths);
+getRouters.get("/quarterly-balance/:orderType/summary", quarterlySummary);
+getRouters.get("/quarterly-balance/:orderType/detail", quarterlyDetail);
 
 
 
