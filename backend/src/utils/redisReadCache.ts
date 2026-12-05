@@ -89,10 +89,10 @@ export const getRedisCached = async <T>(
     return fresh;
 };
 
-const beginWrite = async (): Promise<void> => {
+const beginWrite = async (): Promise<boolean> => {
     localActiveWrites += 1;
 
-    if (redis.status !== "ready") return;
+    if (redis.status !== "ready") return false;
 
     try {
         await redis
@@ -101,15 +101,17 @@ const beginWrite = async (): Promise<void> => {
             .incr(ACTIVE_WRITES_KEY)
             .expire(ACTIVE_WRITES_KEY, 3600)
             .exec();
+        return true;
     } catch (error) {
         console.warn("Redis cache pre-invalidation failed:", error);
+        return false;
     }
 };
 
-const finishWrite = async (): Promise<void> => {
+const finishWrite = async (redisTracked: boolean): Promise<void> => {
     localActiveWrites = Math.max(0, localActiveWrites - 1);
 
-    if (redis.status !== "ready") return;
+    if (!redisTracked || redis.status !== "ready") return;
 
     try {
         // Atomic completion prevents concurrent writes from clearing each
@@ -143,16 +145,27 @@ export const redisReadCacheMiddleware = (
         return;
     }
 
-    void beginWrite().finally(() => {
+    void beginWrite().then((redisTracked) => {
         let completed = false;
         const complete = (): void => {
             if (completed) return;
             completed = true;
-            void finishWrite();
+            void finishWrite(redisTracked);
         };
 
         res.once("finish", complete);
-        res.once("close", complete);
+        res.once("close", () => {
+            // A client disconnect can close the socket before the DB write
+            // finishes. Release this process-local guard, but leave the shared
+            // Redis marker to expire rather than exposing possibly stale data.
+            if (!res.writableFinished && !completed) {
+                completed = true;
+                localActiveWrites = Math.max(0, localActiveWrites - 1);
+            }
+        });
+        next();
+    }).catch((error) => {
+        console.warn("Redis cache write guard failed:", error);
         next();
     });
 };
