@@ -9,6 +9,7 @@ import type { Request, Response } from "express";
 import type { Prisma } from "@prisma/client";
 import prisma from "../../database/prismaClient/prisma";
 import { calculateYarnCompStat } from "../../utils/yarnCompStat";
+import { getRedisCached } from "../../utils/redisReadCache";
 
 type FilterLevel = "workOrder" | "styleRequirement" | "composition" | "yarnDyeingJob";
 
@@ -84,104 +85,107 @@ export const getAllOrders = async (req: Request, res: Response) => {
             return res.status(400).json({ type: "error", message: "orderType is required" });
         }
 
-        // const page = Math.max(1, Number(req.query.page) || 1);
-        // const limit = Math.max(1, Number(req.query.limit) || 50);
-        // const skip = (page - 1) * limit;
-
         let filters: Record<string, string[]> = {};
         if (typeof req.query.filters === "string") {
             try { filters = JSON.parse(req.query.filters); } catch { /* ignore malformed */ }
         }
 
-        const workOrderWhere = buildWorkOrderWhere(orderType, filters);
+        const normalizedFilters = Object.fromEntries(
+            Object.entries(filters)
+                .sort(([a], [b]) => a.localeCompare(b))
+                .map(([key, values]) => [key, [...(values ?? [])].sort()])
+        );
+        const cacheKey = `orders:list:${orderType}:${JSON.stringify(normalizedFilters)}`;
 
-        const where: Prisma.jobsWhereInput = {
-            workOrders: { some: workOrderWhere },
-        };
+        const responseData = await getRedisCached(
+            cacheKey,
+            async () => {
+                const workOrderWhere = buildWorkOrderWhere(orderType, filters);
+                const where: Prisma.jobsWhereInput = {
+                    workOrders: { some: workOrderWhere },
+                };
 
-        const [jobsResult, total] = await Promise.all([
-            prisma.jobs.findMany({
-                where,
-                // skip,
-                orderBy: {createdAt: "desc"},
-
-                take: 40,
-                select: {
-                    jobNo: true,
-                    createdAt: true,
-                    workOrders: {
-                        where: workOrderWhere,
-                        select: {
-                            id: true,
-                            workOrderNo: true,
-                            workOrderPlaceDate: true,
-                            month: true,
-                            styleNo: true,
-                            lotNo: true,
-                            orderType: true,
-                            factoryName: true,
-                            machineDia: true,
-                            yarnCount: true,
-                            stichLength: true,
-                            isCancelled: true,
-                            reason: true,
-                            remarks: true,
-                            revisionCount: true,
-                            revisIonRemarks: true,
-                            newWorkOrderPlaceDate: true,
-                            compositions: {
-                                select: {
-                                    id: true,
-                                    composition: true,
-                                    color: true,
-                                    orderQty: true,
-                                    workOrderQty: true,
-                                    unitePrice: true,
-                                    stichLength: true,
-                                    lotNo: true,
-                                    yarnCount: true,
-                                    deliveries: {
-                                        select: { id: true, deliveryQty: true, deliveryType: true },
+                const jobsResult = await prisma.jobs.findMany({
+                    where,
+                    orderBy: { createdAt: "desc" },
+                    take: 40,
+                    select: {
+                        jobNo: true,
+                        createdAt: true,
+                        workOrders: {
+                            where: workOrderWhere,
+                            select: {
+                                id: true,
+                                workOrderNo: true,
+                                workOrderPlaceDate: true,
+                                month: true,
+                                styleNo: true,
+                                lotNo: true,
+                                orderType: true,
+                                factoryName: true,
+                                machineDia: true,
+                                yarnCount: true,
+                                stichLength: true,
+                                isCancelled: true,
+                                reason: true,
+                                remarks: true,
+                                revisionCount: true,
+                                revisIonRemarks: true,
+                                newWorkOrderPlaceDate: true,
+                                compositions: {
+                                    select: {
+                                        id: true,
+                                        composition: true,
+                                        color: true,
+                                        orderQty: true,
+                                        workOrderQty: true,
+                                        unitePrice: true,
+                                        stichLength: true,
+                                        lotNo: true,
+                                        yarnCount: true,
+                                        deliveries: {
+                                            select: { id: true, deliveryQty: true, deliveryType: true },
+                                        },
                                     },
                                 },
-                            },
-                            styleRequirement: {
-                                select: {
-                                    processLoss: true,
-                                    buyerName: true,
-                                    styleNo: true,
-                                    rows: {
-                                        select: {
-                                            color: true,
-                                            composition: true,
-                                            orderQty: true,
-                                            finishRequiredQty: true,
-                                            finishDia: true,
+                                styleRequirement: {
+                                    select: {
+                                        processLoss: true,
+                                        buyerName: true,
+                                        styleNo: true,
+                                        rows: {
+                                            select: {
+                                                color: true,
+                                                composition: true,
+                                                orderQty: true,
+                                                finishRequiredQty: true,
+                                                finishDia: true,
+                                            },
                                         },
                                     },
                                 },
                             },
                         },
                     },
-                },
-            }),
-            prisma.jobs.count({ where }),
-        ]);
+                });
 
-        if (jobsResult.length === 0) {
+                if (jobsResult.length === 0) return null;
+
+                return {
+                    type: "success" as const,
+                    data: calculateYarnCompStat(jobsResult),
+                };
+            },
+            15,
+        );
+
+        if (!responseData) {
             return res.status(404).json({ type: "error", message: "No factory order details found" });
         }
 
-        // 🔥 UNCOMMENTED: this was disabled before, so delivery stats (including
-        // Grey Return) were never being computed and attached to the response at all.
-        const statsResult = calculateYarnCompStat(jobsResult);
-
-        return res.status(200).json({
-            type: "success",
-            data: statsResult,
-        });
-    } catch (e) {
-        console.error(e);
+        return res.status(200).json(responseData);
+    } catch (error) {
+        console.error(error);
         return res.status(500).json({ type: "error", message: "Internal server error" });
     }
 };

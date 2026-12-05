@@ -14,6 +14,7 @@ import { initSocketRoutes } from "./socketRoutes/socket.routes";
 import { startSystemMonitor, stopSystemMonitor } from "./monitoring/systemMonitor";
 import { connectRedis, disconnectRedis } from "./redis/connect.redis";
 import { initUserActivityMonitor } from "./monitoring/userActivity";
+import { redisReadCacheMiddleware } from "./utils/redisReadCache";
 
 const app = express();
 app.disable("x-powered-by");
@@ -45,6 +46,7 @@ app.get("/health", (_req: Request, res: Response) => {
 });
 
 app.use(trackRequests);
+app.use(redisReadCacheMiddleware);
 app.use("/api", router);
 app.use("/api", getRouters);
 app.use("/api", updateRouters);
