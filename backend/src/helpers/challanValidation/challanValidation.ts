@@ -1,15 +1,11 @@
-import prisma from "../../database/prismaClient/prisma";
+import type { Prisma } from "@prisma/client";
 
 interface ChallanValidationResult {
     success: boolean;
     message?: string;
-    duplicate?: any;
+    duplicate?: { id: number };
 }
 
-// Mirrors FACTORY_OPTIONAL_DELIVERY_TYPES in the frontend (Deliveries.jsx)
-// and updateJobs.ts — these are internal processing steps, not
-// factory-to-factory movements, so toFactory/fromFactory arrive as "" and
-// there's no work-order factory to match against either side.
 const FACTORY_OPTIONAL_DELIVERY_TYPES = new Set([
     "Received From Compacting",
     "Received From Reprocess",
@@ -20,37 +16,27 @@ const isFactoryOptional = (deliveryType: string) =>
     FACTORY_OPTIONAL_DELIVERY_TYPES.has(deliveryType);
 
 export const challanValidation = async (
+    tx: Prisma.TransactionClient,
     challanNo: number,
     workOrderId: string,
     toFactory: string,
-    fromFactory: string, // 🔥 ADDED: needed to validate the reverse (receiving) direction
+    fromFactory: string,
     yarnId: number,
-    deliveryType: string
+    deliveryType: string,
+    lotNo: string,
+    piId: string,
+    batchNo: string
 ): Promise<ChallanValidationResult> => {
-    const workOrder = await prisma.workOrder.findFirst({
-        where: {
-            id: Number(workOrderId),
-        },
-        select: {
-            factoryName: true,
-        },
+    const workOrder = await tx.workOrder.findUnique({
+        where: { id: Number(workOrderId) },
+        select: { factoryName: true },
     });
 
     if (!workOrder) {
-        return {
-            success: false,
-            message: "Invalid work order.",
-        };
+        return { success: false, message: "Invalid work order." };
     }
 
-    // Compacting/Reprocess/HEAT Set are internal process steps with no
-    // to/from factory — skip the sending/receiving factory match check
-    // for these types instead of comparing workOrder.factoryName against
-    // an empty string (which would always fail).
     if (!isFactoryOptional(deliveryType)) {
-        // The work order's factory must be on ONE side of the transaction —
-        // either receiving (toFactory) for an outbound delivery, or
-        // sending back (fromFactory) for a return/receipt.
         const isOutbound = workOrder.factoryName === toFactory;
         const isReturn = workOrder.factoryName === fromFactory;
 
@@ -62,25 +48,29 @@ export const challanValidation = async (
         }
     }
 
-    const duplicate = await prisma.deliveries.findFirst({
+    // A PI can contain multiple lots and yarn counts. Duplicate detection must
+    // therefore be scoped to the actual PI/lot/batch identity, not PI alone.
+    const duplicate = await tx.deliveries.findFirst({
         where: {
-            challanNo: Number(challanNo),
+            challanNo,
             toFactory,
             fromFactory,
-            yarnId: Number(yarnId),
+            yarnId,
             deliveryType,
+            lotNo,
+            piId,
+            batchNo,
         },
+        select: { id: true },
     });
 
     if (duplicate) {
         return {
             success: false,
-            message: `This challan already has a "${deliveryType}" delivery for this composition and factory.`,
+            message: `This challan already has a "${deliveryType}" delivery for this PI, lot and batch.`,
             duplicate,
         };
     }
 
-    return {
-        success: true,
-    };
+    return { success: true };
 };
