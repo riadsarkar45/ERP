@@ -595,12 +595,16 @@ export const yarnStockTable = async (
     });
 
     const ambiguousDeliveries = resolvedDeliveries.filter(
-      (item) => !item.piNo || !item.lotNo || !item.yarnCount
+      (item) =>
+        !item.piNo ||
+        !item.lotNo ||
+        !item.yarnCount ||
+        (normalize(item.delivery.deliveryType) === RETURN_FROM_YARN_DYE && !item.batchNo)
     );
     if (ambiguousDeliveries.length) {
       return res.status(409).json({
         success: false,
-        message: "Some delivery rows cannot be mapped to one exact PI + lot + yarn count bucket. Correct their identity before stock aggregation.",
+        message: "Some delivery rows cannot be mapped to one exact PI + lot + yarn count + required batch bucket. Correct their identity before stock aggregation.",
         deliveryIds: ambiguousDeliveries.map((item) => item.delivery.id),
       });
     }
