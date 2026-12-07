@@ -105,6 +105,10 @@ const flattenDeliveries = (workOrders) => {
         composition: comp.composition || "—",
         color: comp.color || "—",
         workOrderQty: comp.workOrderQty || 0,
+        piId: comp.piId || "",
+        lotNo: comp.lotNo || "",
+        yarnCount: comp.yarnCount || "",
+        yarnColors: comp.yarnColors || [],
         deliveries: comp.deliveries || [],
         buyerName: styleReq.buyerName || comp.buyerName || comp.styleRequirementRow?.buyerName,
         jobNo: styleReq.jobNo || comp.jobNo,
@@ -284,6 +288,26 @@ const LinkedCompositionStrip = ({ details, selectedId, knittingFactory, pendingQ
   );
 };
 
+const getStockIdentityOptions = (row) => {
+  const bookings = (row.yarnColors || [])
+    .filter((item) => item?.piId && item?.lotNo && item?.yarnCount)
+    .map((item) => ({
+      piId: String(item.piId).trim(),
+      lotNo: String(item.lotNo).trim(),
+      yarnCount: String(item.yarnCount).trim(),
+    }));
+  if (bookings.length) return bookings;
+
+  if (row.piId && row.lotNo && row.yarnCount) {
+    return [{
+      piId: String(row.piId).trim(),
+      lotNo: String(row.lotNo).trim(),
+      yarnCount: String(row.yarnCount).trim(),
+    }];
+  }
+  return [];
+};
+
 const DeliveryRowInputs = ({
   row,
   group,
@@ -301,9 +325,44 @@ const DeliveryRowInputs = ({
   const fromFactoryValue = rowChangedField.fromFactory ?? defaults.fromFactory;
 
   const factoryOptional = isFactoryOptional(rowChangedField.deliveryType);
+  const identityOptions = getStockIdentityOptions(row);
+  const selectedIdentityIndex = identityOptions.findIndex((item) =>
+    item.piId.toUpperCase() === String(rowChangedField.piId || "").trim().toUpperCase() &&
+    item.lotNo.toUpperCase() === String(rowChangedField.lotNo || "").trim().toUpperCase() &&
+    item.yarnCount.toUpperCase() === String(rowChangedField.yarnCount || "").trim().toUpperCase()
+  );
+  const identityValue = selectedIdentityIndex >= 0
+    ? String(selectedIdentityIndex)
+    : identityOptions.length === 1 ? "0" : "";
 
   return (
     <div className="flex flex-wrap gap-2 items-end">
+      <div className="flex flex-col gap-1 min-w-[15rem]">
+        <span className="text-[9px] uppercase tracking-wider text-gray-400">PI / Lot / Yarn Count</span>
+        <select
+          value={identityValue}
+          onChange={(e) => {
+            const selected = identityOptions[Number(e.target.value)];
+            if (!selected) return;
+            ["piId", "lotNo", "yarnCount"].forEach((name) =>
+              handleEditOnChange(row.yarnId, { target: { name, value: selected[name] } })
+            );
+          }}
+          className="outline-none border border-gray-200 p-3 rounded-md w-full text-xs bg-white"
+          required
+        >
+          <option value="">Select PI / Lot / Count</option>
+          {identityOptions.map((item, index) => (
+            <option key={index} value={String(index)}>
+              {item.piId} / {item.lotNo} / {item.yarnCount}
+            </option>
+          ))}
+        </select>
+        {identityOptions.length === 0 && (
+          <span className="text-[10px] text-red-600">No PI / lot / count booking found</span>
+        )}
+      </div>
+
       <div className="flex flex-col gap-1">
         <span className="text-[9px] uppercase tracking-wider text-gray-400">Qty</span>
         <input
@@ -593,6 +652,16 @@ const Deliveries = ({ deliveries, deliveryIssue, challanIssue, orderType, change
   const buildRowPayload = (row) => {
     const rowChangedField = changedField?.[row.yarnId] || {};
     const group = groupedRows[row.workOrderId];
+    const identityOptions = getStockIdentityOptions(row);
+    const selectedIdentity = identityOptions.find((item) =>
+      item.piId.toUpperCase() === String(rowChangedField.piId || "").trim().toUpperCase() &&
+      item.lotNo.toUpperCase() === String(rowChangedField.lotNo || "").trim().toUpperCase() &&
+      item.yarnCount.toUpperCase() === String(rowChangedField.yarnCount || "").trim().toUpperCase()
+    ) || (identityOptions.length === 1 ? identityOptions[0] : null);
+
+    if (!selectedIdentity) {
+      return { error: `Please select the correct PI, lot and yarn count for ${row.composition}` };
+    }
 
     if (!rowChangedField.deliveryType) {
       return { error: `Please select a Delivery Type for ${row.composition}` };
@@ -652,6 +721,9 @@ const Deliveries = ({ deliveries, deliveryIssue, challanIssue, orderType, change
       date,
       challanNo,
       deliveryType: rowChangedField.deliveryType,
+      piId: selectedIdentity.piId,
+      lotNo: selectedIdentity.lotNo,
+      yarnCount: selectedIdentity.yarnCount,
       deliveryQty: parsedQty,
       finishReceivedQty: parsedFinishQty,
       deliveries: finalDeliveries,
