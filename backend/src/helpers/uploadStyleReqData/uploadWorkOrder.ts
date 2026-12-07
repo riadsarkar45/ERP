@@ -12,7 +12,6 @@ interface KWOParsedRow {
     style: string;
     color: string;
     composition: string;
-    styleRequirementRowId?: string;
     knittingFactoryName: string;
     knittingWorkOrderQty: number;
     knittingPricePerKg: number;
@@ -231,14 +230,11 @@ export const uploadKWODataFromFile = async (
                     select: { id: true, color: true, composition: true },
                 });
 
-                const styleReqRowsByText = new Map<string, number[]>();
+                const styleReqRowLookup = new Map<string, number>();
                 for (const srRow of styleReqRows) {
                     const key = `${normalizeMatchText(srRow.color)}::${normalizeMatchText(srRow.composition)}`;
-                    const ids = styleReqRowsByText.get(key) ?? [];
-                    ids.push(srRow.id);
-                    styleReqRowsByText.set(key, ids);
+                    styleReqRowLookup.set(key, srRow.id);
                 }
-                const validStyleReqRowIds = new Set(styleReqRows.map((row) => row.id));
 
                 // Scoped by workOrderNo + jobNo + (month OR PO) + factoryName,
                 // matching buildWOKey exactly.
@@ -317,31 +313,18 @@ export const uploadKWODataFromFile = async (
                         }
                     });
 
-                    const compositionsData = woRows.map((row, rowIndex) => {
-                        const suppliedRowId = String(row.styleRequirementRowId ?? "").trim();
-                        let styleRequirementRowId: number;
+                    const compositionsData = woRows.map(row => {
+                        const matchKey = `${normalizeMatchText(row.color)}::${normalizeMatchText(row.composition)}`;
+                        const styleRequirementRowId = styleReqRowLookup.get(matchKey) ?? null;
 
-                        if (suppliedRowId) {
-                            const parsedId = Number(suppliedRowId);
-                            if (!Number.isInteger(parsedId) || !validStyleReqRowIds.has(parsedId)) {
-                                throw new Error(
-                                    `Invalid Style Requirement Row ID "${suppliedRowId}" on work order row ${rowIndex + 1}.`
-                                );
-                            }
-                            styleRequirementRowId = parsedId;
-                        } else {
-                            const matchKey = `${normalizeMatchText(row.color)}::${normalizeMatchText(row.composition)}`;
-                            const candidates = styleReqRowsByText.get(matchKey) ?? [];
-
-                            if (candidates.length !== 1) {
-                                throw new Error(
-                                    candidates.length === 0
-                                        ? `No Style Requirement row matches color "${row.color}" and composition "${row.composition}" for job "${normalizedJobNo}".`
-                                        : `Ambiguous Style Requirement match for color "${row.color}" and composition "${row.composition}" on work order row ${rowIndex + 1}. Add the exact "Style Requirement Row ID" column to this upload row.`
-                                );
-                            }
-
-                            styleRequirementRowId = candidates[0]!;
+                        if (!styleRequirementRowId) {
+                            summary.compositionsUnmatched++;
+                            console.warn(
+                                `⚠️ No StyleRequirementRow match for jobNo "${normalizedJobNo}", ` +
+                                `color "${row.color}", composition "${row.composition}". ` +
+                                `Inserting composition WITHOUT styleRequirementRowId link — ` +
+                                `this will likely cause delivery matching to fail later.`
+                            );
                         }
 
                         return {
