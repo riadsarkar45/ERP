@@ -337,12 +337,14 @@ const clean = (value?: string | null): string =>
 const makeKey = (
   piNo: string,
   lotNo: string,
-  yarnCount: string
+  yarnCount: string,
+  batchNo = ""
 ): string =>
   JSON.stringify([
     normalize(piNo),
     normalize(lotNo),
     normalize(yarnCount),
+    normalize(batchNo),
   ]);
 
 const toDateString = (date: Date): string =>
@@ -356,6 +358,7 @@ type YarnStockRow = {
   yarnCount: string;
   composition: string;
   lot: string;
+  batchNo: string;
 
   received: number;
   returnSpinning: number;
@@ -521,6 +524,7 @@ export const yarnStockTable = async (
         select: {
           piId: true,
           lotNo: true,
+          batchNo: true,
           deliveryQty: true,
           deliveryType: true,
           deliveryDate: true,
@@ -568,17 +572,16 @@ export const yarnStockTable = async (
         const matches = composition.yarnColors.filter(
           (color) =>
             normalize(color.lotNo) === normalize(lotNo) &&
-            (!piNo ||
-              !clean(color.piId) ||
-              normalize(color.piId) === normalize(piNo))
+            (!piNo || normalize(color.piId) === normalize(piNo))
         );
+        const distinctCounts = [...new Set(
+          matches.map((color) => clean(color.yarnCount)).filter(Boolean)
+        )];
 
-        const match = matches[0];
-
-        if (match) {
-          if (!yarnCount) yarnCount = clean(match.yarnCount);
-          if (!piNo) piNo = clean(match.piId);
-        }
+        // Never select matches[0]. A PI + lot can legitimately contain
+        // multiple yarn counts, so only resolve an unambiguous count.
+        if (!yarnCount && distinctCounts.length === 1) yarnCount = distinctCounts[0];
+        if (!piNo && matches.length === 1) piNo = clean(matches[0].piId);
       }
 
       return {
@@ -586,8 +589,20 @@ export const yarnStockTable = async (
         lotNo,
         piNo,
         yarnCount,
+        batchNo: clean(delivery.batchNo),
       };
     });
+
+    const ambiguousDeliveries = resolvedDeliveries.filter(
+      (item) => !item.piNo || !item.lotNo || !item.yarnCount
+    );
+    if (ambiguousDeliveries.length) {
+      return res.status(409).json({
+        success: false,
+        message: "Some delivery rows cannot be mapped to one exact PI + lot + yarn count bucket. Correct their identity before stock aggregation.",
+        deliveryIds: ambiguousDeliveries.map((item) => item.delivery.id),
+      });
+    }
 
     // 2. COLLECT PI NUMBERS
 
@@ -652,13 +667,15 @@ export const yarnStockTable = async (
     const getRow = (
       piNo: string,
       lotNo: string,
-      yarnCount: string
+      yarnCount: string,
+      batchNo = ""
     ): YarnStockRow => {
 
       const key = makeKey(
         piNo,
         lotNo,
-        yarnCount
+        yarnCount,
+        batchNo
       );
 
       let row = rows.get(key);
@@ -683,6 +700,7 @@ export const yarnStockTable = async (
           yarnCount,
           composition: "",
           lot: lotNo,
+          batchNo,
 
           received: 0,
           returnSpinning: 0,
@@ -810,19 +828,12 @@ export const yarnStockTable = async (
 
     for (const item of resolvedDeliveries) {
 
-      const { delivery, lotNo, piNo, yarnCount } = item;
+      const { delivery, lotNo, piNo, yarnCount, batchNo } = item;
+      if (!lotNo || !piNo || !yarnCount) continue;
 
-      if (!lotNo) continue;
-
-      const row = getRow(
-        piNo,
-        lotNo,
-        yarnCount
-      );
-
-      const type = normalize(
-        delivery.deliveryType
-      );
+      const type = normalize(delivery.deliveryType);
+      const stockBatchNo = type === RETURN_FROM_YARN_DYE ? batchNo : "";
+      const row = getRow(piNo, lotNo, yarnCount, stockBatchNo);
 
       if (type === DELIVERY_TO_KNITTING) {
 
@@ -853,73 +864,6 @@ export const yarnStockTable = async (
       updateDate(row, delivery.deliveryDate);
     }
 
-    // 7.5 MERGE ORPHAN ROWS
-    //
-    // An "orphan" row has assigned/delivery quantities but no spinning
-    // received/returned quantity. This usually happens when the PI or
-    // yarn count text differs between the spinning movement and the
-    // delivery/composition, so they end up on different row keys.
-    //
-    // We only merge when there is exactly ONE possible target row for
-    // the same lot, so we never guess between several candidates.
-
-    const isOrphan = (row: YarnStockRow): boolean =>
-      row.received === 0 && row.returnSpinning === 0;
-
-    for (const [orphanKey, orphan] of Array.from(rows.entries())) {
-
-      if (!isOrphan(orphan)) continue;
-
-      const lotName = normalize(orphan.lot);
-
-      const candidates = Array.from(rows.entries()).filter(
-        ([key, row]) =>
-          key !== orphanKey &&
-          !isOrphan(row) &&
-          normalize(row.lot) === lotName
-      );
-
-      const tiers = [
-        // 1) same lot + same PI
-        candidates.filter(
-          ([, row]) =>
-            normalize(row.piNo) === normalize(orphan.piNo)
-        ),
-
-        // 2) same lot + same yarn count
-        candidates.filter(
-          ([, row]) =>
-            normalize(row.yarnCount) ===
-            normalize(orphan.yarnCount)
-        ),
-
-        // 3) same lot only
-        candidates,
-      ];
-
-      const match = tiers.find((tier) => tier.length === 1);
-
-      if (!match) continue;
-
-      const target = match[0]![1];
-
-      target.assignQty += orphan.assignQty;
-      target.deliveryKnitting += orphan.deliveryKnitting;
-      target.returnFromKnitting += orphan.returnFromKnitting;
-      target.deliveryForYd += orphan.deliveryForYd;
-      target.returnFromYd += orphan.returnFromYd;
-
-      if (
-        orphan.date &&
-        (!target.date || orphan.date < target.date)
-      ) {
-        target.date = orphan.date;
-      }
-
-      rows.delete(orphanKey);
-    }
-
-    // --------------------------------------------------
     // 8. FINAL RESPONSE
     // --------------------------------------------------
 
