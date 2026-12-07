@@ -424,13 +424,14 @@ function matchRows(
     lines: CleanLine[]
 ): number[] {
     const validIds = new Set(rows.map((r) => r.id));
-    const idsByKey = new Map<string, number[]>();
+    const idByKey = new Map<string, number>();
 
     for (const row of rows) {
         const key = rowKey(row.composition, row.color);
-        const ids = idsByKey.get(key) ?? [];
-        ids.push(row.id);
-        idsByKey.set(key, ids);
+
+        if (!idByKey.has(key)) {
+            idByKey.set(key, row.id);
+        }
     }
 
     return lines.map((line, i) => {
@@ -445,19 +446,12 @@ function matchRows(
             return line.styleRequirementRowId;
         }
 
-        const candidates = idsByKey.get(
+        const matched = idByKey.get(
             rowKey(line.composition, line.color)
-        ) ?? [];
+        );
 
-        if (candidates.length === 1) {
-            return candidates[0]!;
-        }
-
-        if (candidates.length > 1) {
-            throw new HttpError(
-                400,
-                `Composition ${i + 1}: multiple Style Requirement rows match "${line.composition}" / "${line.color}". Refresh the form and submit again so the exact row ID is included.`
-            );
+        if (matched !== undefined) {
+            return matched;
         }
 
         if (rows.length === 1) {
