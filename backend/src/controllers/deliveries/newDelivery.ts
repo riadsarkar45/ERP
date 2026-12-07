@@ -15,8 +15,8 @@ interface UpdateJobsBody {
     fromFactory: string;
     date: string;
     challanNo: number;
-    lotNo: string;
-    piId: string;
+    lotNo?: string;
+    piId?: string;
     yarnCount?: string;
     batchNo?: string;
     deliveries: DeliveryItem[];
@@ -63,119 +63,71 @@ export const updateJobs = async (req: Request, res: Response) => {
             });
         }
 
-        if (typeof lotNo !== "string" || !lotNo.trim() ||
-            typeof piId !== "string" || !piId.trim()) {
-            return res.status(400).json({
-                type: "error",
-                message: "Both lotNo and piId are required for delivery stock identity",
-            });
-        }
+        const requiresYarnIdentity =
+            checkYarnIfExist.orderType === "yarnDyeingOrder" ||
+            deliveries.some((item) => /yarn/i.test(item.deliveryType));
 
-        const invalidDelivery = deliveries.find((item) =>
-            !item ||
-            typeof item.deliveryType !== "string" ||
-            !item.deliveryType.trim() ||
-            !Number.isFinite(Number(item.qty)) ||
-            Number(item.qty) <= 0
-        );
-        if (invalidDelivery) {
-            return res.status(400).json({
-                type: "error",
-                message: "Every delivery entry must contain a deliveryType and a positive quantity",
-            });
-        }
-
-        const yarnIdNum = Number(yarnId);
-        if (!Number.isSafeInteger(yarnIdNum) || yarnIdNum <= 0) {
-            return res.status(400).json({ type: "error", message: "Invalid or missing yarnId" });
-        }
-
-        const challanNoNum = Number(challanNo);
-        if (!Number.isSafeInteger(challanNoNum) || challanNoNum <= 0) {
-            return res.status(400).json({ type: "error", message: "Invalid challanNo" });
-        }
-
-        const deliveryDate = new Date(date);
-        if (Number.isNaN(deliveryDate.getTime())) {
-            return res.status(400).json({ type: "error", message: "Invalid date" });
-        }
-
-        const userId = Number(req.user?.userId);
-        if (!req.user || !Number.isSafeInteger(userId) || userId <= 0) {
-            return res.status(401).json({ type: "error", message: "Unauthorized" });
-        }
-
-        const checkYarnIfExist = await prisma.composition.findUnique({
-            where: { id: yarnIdNum },
-            select: {
-                id: true,
-                workOrderId: true,
-                piId: true,
-                lotNo: true,
-                yarnCount: true,
-                yarnColors: {
-                    select: { piId: true, lotNo: true, yarnCount: true },
-                },
-            },
-        });
-
-        if (!checkYarnIfExist) {
-            return res.status(404).json({ type: "error", message: "Yarn not found" });
-        }
-
-        const resolvedWorkOrderId =
-            checkYarnIfExist.workOrderId ??
-            (queryWorkOrderId ? Number(queryWorkOrderId) : null);
-
-        if (resolvedWorkOrderId === null ||
-            resolvedWorkOrderId === undefined ||
-            !Number.isSafeInteger(Number(resolvedWorkOrderId))) {
-            return res.status(400).json({
-                type: "error",
-                message: "Work order not found for this yarn",
-            });
-        }
-
-        const normalizedLot = lotNo.trim().toUpperCase();
-        const normalizedPi = piId.trim().toUpperCase();
+        const normalizedLot = typeof lotNo === "string" ? lotNo.trim().toUpperCase() : "";
+        const normalizedPi = typeof piId === "string" ? piId.trim().toUpperCase() : "";
         const normalizedCount = typeof requestedYarnCount === "string" ? requestedYarnCount.trim().toUpperCase() : "";
-        const bookingMatches = checkYarnIfExist.yarnColors.filter((color) =>
-            (color.lotNo ?? "").trim().toUpperCase() === normalizedLot &&
-            (color.piId ?? "").trim().toUpperCase() === normalizedPi &&
-            (!normalizedCount || (color.yarnCount ?? "").trim().toUpperCase() === normalizedCount)
-        );
 
-        if (checkYarnIfExist.yarnColors.length > 0 && bookingMatches.length === 0) {
-            return res.status(409).json({
-                type: "error",
-                message: "The selected PI and lot do not belong to this composition's yarn booking",
-            });
-        }
+        let resolvedYarnCount = "";
+        let storedLotNo = "NULL";
+        let storedPiId = "NULL";
 
-        if (checkYarnIfExist.yarnColors.length === 0) {
-            const compositionPi = (checkYarnIfExist.piId ?? "").trim().toUpperCase();
-            const compositionLot = (checkYarnIfExist.lotNo ?? "").trim().toUpperCase();
-            const compositionCount = (checkYarnIfExist.yarnCount ?? "").trim().toUpperCase();
-            if (!compositionPi || !compositionLot ||
-                compositionPi !== normalizedPi || compositionLot !== normalizedLot ||
-                (normalizedCount && compositionCount !== normalizedCount)) {
-                return res.status(409).json({
+        if (requiresYarnIdentity) {
+            if (!normalizedLot || !normalizedPi) {
+                return res.status(400).json({
                     type: "error",
-                    message: "The selected PI and lot do not exactly match this composition's stock identity",
+                    message: "Select PI and lot for yarn inventory deliveries",
                 });
             }
-        }
 
-        const bookingCounts = new Set(
-            bookingMatches.map((item) => (item.yarnCount ?? "").trim().toUpperCase()).filter(Boolean)
-        );
-        const resolvedYarnCount = normalizedCount || [...bookingCounts][0] || (checkYarnIfExist.yarnCount ?? "").trim();
-        if (!resolvedYarnCount || (bookingCounts.size > 1 && !normalizedCount)) {
-            return res.status(409).json({
-                type: "error",
-                message: "This PI and lot map to multiple yarn counts. Delivery cannot be safely identified without selecting a yarn count.",
-                yarnCounts: [...bookingCounts],
-            });
+            const bookingMatches = checkYarnIfExist.yarnColors.filter((color) =>
+                (color.lotNo ?? "").trim().toUpperCase() === normalizedLot &&
+                (color.piId ?? "").trim().toUpperCase() === normalizedPi &&
+                (!normalizedCount || (color.yarnCount ?? "").trim().toUpperCase() === normalizedCount)
+            );
+
+            if (checkYarnIfExist.yarnColors.length > 0 && bookingMatches.length === 0) {
+                return res.status(409).json({
+                    type: "error",
+                    message: "The selected PI and lot/count do not belong to this composition's yarn booking",
+                });
+            }
+
+            if (checkYarnIfExist.yarnColors.length === 0) {
+                const compositionPi = (checkYarnIfExist.piId ?? "").trim().toUpperCase();
+                const compositionLot = (checkYarnIfExist.lotNo ?? "").trim().toUpperCase();
+                const compositionCount = (checkYarnIfExist.yarnCount ?? "").trim().toUpperCase();
+                if (!compositionPi || !compositionLot ||
+                    compositionPi !== normalizedPi || compositionLot !== normalizedLot ||
+                    (normalizedCount && compositionCount !== normalizedCount)) {
+                    return res.status(409).json({
+                        type: "error",
+                        message: "The selected PI and lot/count do not exactly match this composition's stock identity",
+                    });
+                }
+            }
+
+            const bookingCounts = new Set(
+                bookingMatches.map((item) => (item.yarnCount ?? "").trim().toUpperCase()).filter(Boolean)
+            );
+            resolvedYarnCount =
+                normalizedCount ||
+                [...bookingCounts][0] ||
+                (checkYarnIfExist.yarnCount ?? "").trim().toUpperCase();
+
+            if (!resolvedYarnCount || (bookingCounts.size > 1 && !normalizedCount)) {
+                return res.status(409).json({
+                    type: "error",
+                    message: "This PI and lot map to multiple yarn counts. Select the exact yarn count.",
+                    yarnCounts: [...bookingCounts],
+                });
+            }
+
+            storedLotNo = lotNo!.trim();
+            storedPiId = piId!.trim();
         }
 
         const deliveryTypes = new Set(deliveries.map((item) => item.deliveryType.trim()));
@@ -215,7 +167,9 @@ export const updateJobs = async (req: Request, res: Response) => {
                 yarnIdNum,
                 item.deliveryType.trim(),
                 piId.trim().toUpperCase(),
-                lotNo.trim().toUpperCase(),
+                storedLotNo.toUpperCase(),
+                storedPiId.toUpperCase(),
+                resolvedYarnCount.toUpperCase(),
                 cleanBatchNo.toUpperCase(),
             ]);
             if (requestIdentities.has(identity)) {
@@ -241,9 +195,9 @@ export const updateJobs = async (req: Request, res: Response) => {
                         cleanFromFactory,
                         checkYarnIfExist.id,
                         delivery.deliveryType.trim(),
-                        lotNo.trim(),
-                        piId.trim(),
-                        resolvedYarnCount,
+                        storedLotNo,
+                        storedPiId,
+                        resolvedYarnCount || "NULL",
                         cleanBatchNo
                     )
                 )
@@ -291,9 +245,9 @@ export const updateJobs = async (req: Request, res: Response) => {
                         toFactory: cleanToFactory,
                         yarnCompId: checkYarnIfExist.id,
                         createdBy: userId,
-                        lotNo: lotNo.trim(),
-                        piId: piId.trim(),
-                        yarnCount: resolvedYarnCount,
+                        lotNo: storedLotNo,
+                        piId: storedPiId,
+                        yarnCount: resolvedYarnCount || null,
                         batchNo: cleanBatchNo,
                     },
                     select: { id: true },
