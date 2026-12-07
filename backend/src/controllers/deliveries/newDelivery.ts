@@ -148,6 +148,18 @@ export const updateJobs = async (req: Request, res: Response) => {
             });
         }
 
+        if (checkYarnIfExist.yarnColors.length === 0) {
+            const compositionPi = (checkYarnIfExist.piId ?? "").trim().toUpperCase();
+            const compositionLot = (checkYarnIfExist.lotNo ?? "").trim().toUpperCase();
+            if (!compositionPi || !compositionLot ||
+                compositionPi !== normalizedPi || compositionLot !== normalizedLot) {
+                return res.status(409).json({
+                    type: "error",
+                    message: "The selected PI and lot do not exactly match this composition's stock identity",
+                });
+            }
+        }
+
         const bookingCounts = new Set(
             bookingMatches.map((item) => (item.yarnCount ?? "").trim().toUpperCase()).filter(Boolean)
         );
