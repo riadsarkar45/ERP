@@ -17,6 +17,7 @@ interface UpdateJobsBody {
     challanNo: number;
     lotNo: string;
     piId: string;
+    yarnCount?: string;
     batchNo?: string;
     deliveries: DeliveryItem[];
 }
@@ -49,6 +50,7 @@ export const updateJobs = async (req: Request, res: Response) => {
             challanNo,
             lotNo,
             piId,
+            yarnCount: requestedYarnCount,
             batchNo,
             deliveries,
         } = body;
@@ -136,9 +138,11 @@ export const updateJobs = async (req: Request, res: Response) => {
 
         const normalizedLot = lotNo.trim().toUpperCase();
         const normalizedPi = piId.trim().toUpperCase();
+        const normalizedCount = typeof requestedYarnCount === "string" ? requestedYarnCount.trim().toUpperCase() : "";
         const bookingMatches = checkYarnIfExist.yarnColors.filter((color) =>
             (color.lotNo ?? "").trim().toUpperCase() === normalizedLot &&
-            (color.piId ?? "").trim().toUpperCase() === normalizedPi
+            (color.piId ?? "").trim().toUpperCase() === normalizedPi &&
+            (!normalizedCount || (color.yarnCount ?? "").trim().toUpperCase() === normalizedCount)
         );
 
         if (checkYarnIfExist.yarnColors.length > 0 && bookingMatches.length === 0) {
@@ -151,8 +155,10 @@ export const updateJobs = async (req: Request, res: Response) => {
         if (checkYarnIfExist.yarnColors.length === 0) {
             const compositionPi = (checkYarnIfExist.piId ?? "").trim().toUpperCase();
             const compositionLot = (checkYarnIfExist.lotNo ?? "").trim().toUpperCase();
+            const compositionCount = (checkYarnIfExist.yarnCount ?? "").trim().toUpperCase();
             if (!compositionPi || !compositionLot ||
-                compositionPi !== normalizedPi || compositionLot !== normalizedLot) {
+                compositionPi !== normalizedPi || compositionLot !== normalizedLot ||
+                (normalizedCount && compositionCount !== normalizedCount)) {
                 return res.status(409).json({
                     type: "error",
                     message: "The selected PI and lot do not exactly match this composition's stock identity",
@@ -163,7 +169,8 @@ export const updateJobs = async (req: Request, res: Response) => {
         const bookingCounts = new Set(
             bookingMatches.map((item) => (item.yarnCount ?? "").trim().toUpperCase()).filter(Boolean)
         );
-        if (bookingCounts.size > 1) {
+        const resolvedYarnCount = normalizedCount || [...bookingCounts][0] || (checkYarnIfExist.yarnCount ?? "").trim();
+        if (!resolvedYarnCount || (bookingCounts.size > 1 && !normalizedCount)) {
             return res.status(409).json({
                 type: "error",
                 message: "This PI and lot map to multiple yarn counts. Delivery cannot be safely identified without selecting a yarn count.",
@@ -186,14 +193,7 @@ export const updateJobs = async (req: Request, res: Response) => {
             });
         }
 
-        if (hasFactoryOptionalType) {
-            if ((toFactory && toFactory.trim()) || (fromFactory && fromFactory.trim())) {
-                return res.status(400).json({
-                    type: "error",
-                    message: "Factory fields must be empty for compacting, reprocess and HEAT Set receipts",
-                });
-            }
-        } else if (!toFactory?.trim() || !fromFactory?.trim()) {
+        if (!hasFactoryOptionalType && (!toFactory?.trim() || !fromFactory?.trim())) {
             return res.status(400).json({
                 type: "error",
                 message: "toFactory and fromFactory are required for this delivery type",
@@ -243,13 +243,14 @@ export const updateJobs = async (req: Request, res: Response) => {
                         delivery.deliveryType.trim(),
                         lotNo.trim(),
                         piId.trim(),
+                        resolvedYarnCount,
                         cleanBatchNo
                     )
                 )
             );
 
             const failures = validations
-                .map((validation, index) => ({ validation, deliveryType: deliveries[index].deliveryType }))
+                .map((validation, index) => ({ validation, deliveryType: deliveries[index]?.deliveryType ?? "Unknown" }))
                 .filter((item) => !item.validation.success);
 
             if (failures.length) {
@@ -292,6 +293,7 @@ export const updateJobs = async (req: Request, res: Response) => {
                         createdBy: userId,
                         lotNo: lotNo.trim(),
                         piId: piId.trim(),
+                        yarnCount: resolvedYarnCount,
                         batchNo: cleanBatchNo,
                     },
                     select: { id: true },
