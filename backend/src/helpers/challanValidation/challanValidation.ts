@@ -53,7 +53,8 @@ export async function challanValidation(
     maybeBatchNo?: string
 ): Promise<ChallanValidationResult> {
     const hasTransaction = typeof txOrChallanNo !== "number";
-    const db = hasTransaction ? txOrChallanNo : prisma;
+    const db: Prisma.TransactionClient | typeof prisma =
+        typeof txOrChallanNo === "number" ? prisma : txOrChallanNo;
     const challanNo = Number(hasTransaction ? challanNoOrWorkOrderId : txOrChallanNo);
     const workOrderId = String(hasTransaction ? workOrderIdOrToFactory : challanNoOrWorkOrderId);
     const toFactory = hasTransaction ? toFactoryOrFromFactory : workOrderIdOrToFactory;
