@@ -337,14 +337,12 @@ const clean = (value?: string | null): string =>
 const makeKey = (
   piNo: string,
   lotNo: string,
-  yarnCount: string,
-  batchNo = ""
+  yarnCount: string
 ): string =>
   JSON.stringify([
     normalize(piNo),
     normalize(lotNo),
     normalize(yarnCount),
-    normalize(batchNo),
   ]);
 
 const toDateString = (date: Date): string =>
@@ -358,7 +356,6 @@ type YarnStockRow = {
   yarnCount: string;
   composition: string;
   lot: string;
-  batchNo: string;
 
   received: number;
   returnSpinning: number;
@@ -525,7 +522,6 @@ export const yarnStockTable = async (
           id: true,
           piId: true,
           lotNo: true,
-          batchNo: true,
           deliveryQty: true,
           deliveryType: true,
           deliveryDate: true,
@@ -590,7 +586,6 @@ export const yarnStockTable = async (
         lotNo,
         piNo,
         yarnCount,
-        batchNo: clean(delivery.batchNo),
       };
     });
 
@@ -598,8 +593,7 @@ export const yarnStockTable = async (
       (item) =>
         !item.piNo ||
         !item.lotNo ||
-        !item.yarnCount ||
-        (normalize(item.delivery.deliveryType) === RETURN_FROM_YARN_DYE && !item.batchNo)
+        !item.yarnCount
     );
     if (ambiguousDeliveries.length) {
       return res.status(409).json({
@@ -672,15 +666,13 @@ export const yarnStockTable = async (
     const getRow = (
       piNo: string,
       lotNo: string,
-      yarnCount: string,
-      batchNo = ""
+      yarnCount: string
     ): YarnStockRow => {
 
       const key = makeKey(
         piNo,
         lotNo,
-        yarnCount,
-        batchNo
+        yarnCount
       );
 
       let row = rows.get(key);
@@ -705,7 +697,6 @@ export const yarnStockTable = async (
           yarnCount,
           composition: "",
           lot: lotNo,
-          batchNo,
 
           received: 0,
           returnSpinning: 0,
@@ -833,12 +824,11 @@ export const yarnStockTable = async (
 
     for (const item of resolvedDeliveries) {
 
-      const { delivery, lotNo, piNo, yarnCount, batchNo } = item;
+      const { delivery, lotNo, piNo, yarnCount } = item;
       if (!lotNo || !piNo || !yarnCount) continue;
 
       const type = normalize(delivery.deliveryType);
-      const stockBatchNo = type === RETURN_FROM_YARN_DYE ? batchNo : "";
-      const row = getRow(piNo, lotNo, yarnCount, stockBatchNo);
+      const row = getRow(piNo, lotNo, yarnCount);
 
       if (type === DELIVERY_TO_KNITTING) {
 
