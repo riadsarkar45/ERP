@@ -412,6 +412,21 @@ const DeliveryRowInputs = ({
         />
       </div>
 
+      {["Yarn Return From Yarn Dye", "Yarn Received From Yarn Dye"].includes(rowChangedField.deliveryType) && (
+        <div className="flex flex-col gap-1">
+          <span className="text-[9px] uppercase tracking-wider text-gray-400">Actual Y/D Batch No</span>
+          <input
+            onChange={(e) => handleEditOnChange(row.yarnId, e)}
+            name="batchNo"
+            value={rowChangedField.batchNo ?? ""}
+            className="outline-none border border-gray-200 p-3 rounded-md w-[10rem] text-xs"
+            type="text"
+            placeholder="Batch No from Y/D"
+            required
+          />
+        </div>
+      )}
+
       <div className="flex flex-col gap-1">
         <span className={`text-[9px] uppercase tracking-wider ${factoryOptional ? "text-gray-300" : "text-gray-400"}`}>
           {orderType === "aopOrder" && "Aop Factory"}
