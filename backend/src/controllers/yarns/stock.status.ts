@@ -522,6 +522,7 @@ export const yarnStockTable = async (
         },
 
         select: {
+          id: true,
           piId: true,
           lotNo: true,
           batchNo: true,
