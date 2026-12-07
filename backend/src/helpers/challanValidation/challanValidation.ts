@@ -1,4 +1,5 @@
 import type { Prisma } from "@prisma/client";
+import prisma from "../../database/prismaClient/prisma";
 
 interface ChallanValidationResult {
     success: boolean;
@@ -15,7 +16,8 @@ const FACTORY_OPTIONAL_DELIVERY_TYPES = new Set([
 const isFactoryOptional = (deliveryType: string) =>
     FACTORY_OPTIONAL_DELIVERY_TYPES.has(deliveryType);
 
-export const challanValidation = async (
+// Transaction-aware form used by the main delivery endpoint.
+export function challanValidation(
     tx: Prisma.TransactionClient,
     challanNo: number,
     workOrderId: string,
@@ -26,8 +28,43 @@ export const challanValidation = async (
     lotNo: string,
     piId: string,
     batchNo: string
-): Promise<ChallanValidationResult> => {
-    const workOrder = await tx.workOrder.findUnique({
+): Promise<ChallanValidationResult>;
+
+// Backwards-compatible form used by the grey-received and yarn-dye endpoints.
+export function challanValidation(
+    challanNo: number,
+    workOrderId: string,
+    toFactory: string,
+    fromFactory: string,
+    yarnId: number,
+    deliveryType: string
+): Promise<ChallanValidationResult>;
+
+export async function challanValidation(
+    txOrChallanNo: Prisma.TransactionClient | number,
+    challanNoOrWorkOrderId: number | string,
+    workOrderIdOrToFactory: string,
+    toFactoryOrFromFactory: string,
+    fromFactoryOrYarnId: string | number,
+    yarnIdOrDeliveryType: number | string,
+    deliveryTypeOrLotNo?: string,
+    lotNoOrPiId?: string,
+    piIdOrBatchNo?: string,
+    maybeBatchNo?: string
+): Promise<ChallanValidationResult> {
+    const hasTransaction = typeof txOrChallanNo !== "number";
+    const db = hasTransaction ? txOrChallanNo : prisma;
+    const challanNo = Number(hasTransaction ? challanNoOrWorkOrderId : txOrChallanNo);
+    const workOrderId = String(hasTransaction ? workOrderIdOrToFactory : challanNoOrWorkOrderId);
+    const toFactory = hasTransaction ? toFactoryOrFromFactory : workOrderIdOrToFactory;
+    const fromFactory = hasTransaction ? String(fromFactoryOrYarnId) : toFactoryOrFromFactory;
+    const yarnId = Number(hasTransaction ? yarnIdOrDeliveryType : fromFactoryOrYarnId);
+    const deliveryType = String(hasTransaction ? deliveryTypeOrLotNo : yarnIdOrDeliveryType);
+    const lotNo = hasTransaction ? lotNoOrPiId : undefined;
+    const piId = hasTransaction ? piIdOrBatchNo : undefined;
+    const batchNo = hasTransaction ? maybeBatchNo : undefined;
+
+    const workOrder = await db.workOrder.findUnique({
         where: { id: Number(workOrderId) },
         select: { factoryName: true },
     });
@@ -48,29 +85,37 @@ export const challanValidation = async (
         }
     }
 
-    // A PI can contain multiple lots and yarn counts. Duplicate detection must
-    // therefore be scoped to the actual PI/lot/batch identity, not PI alone.
-    const duplicate = await tx.deliveries.findFirst({
-        where: {
-            challanNo,
-            toFactory,
-            fromFactory,
-            yarnId,
-            deliveryType,
-            lotNo,
-            piId,
-            batchNo,
-        },
+    const where: Prisma.deliveriesWhereInput = {
+        challanNo,
+        toFactory,
+        fromFactory,
+        yarnId,
+        deliveryType,
+    };
+
+    // Legacy callers do not yet pass the complete inventory identity. Keep
+    // their existing duplicate semantics; the new endpoint always scopes by
+    // PI + lot + batch.
+    if (hasTransaction) {
+        where.lotNo = lotNo;
+        where.piId = piId;
+        where.batchNo = batchNo;
+    }
+
+    const duplicate = await db.deliveries.findFirst({
+        where,
         select: { id: true },
     });
 
     if (duplicate) {
         return {
             success: false,
-            message: `This challan already has a "${deliveryType}" delivery for this PI, lot and batch.`,
+            message: hasTransaction
+                ? `This challan already has a "${deliveryType}" delivery for this PI, lot and batch.`
+                : `This challan already has a "${deliveryType}" delivery for this composition and factory.`,
             duplicate,
         };
     }
 
     return { success: true };
-};
+}
