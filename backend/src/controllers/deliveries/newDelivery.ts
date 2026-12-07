@@ -166,7 +166,6 @@ export const updateJobs = async (req: Request, res: Response) => {
                 cleanFromFactory,
                 yarnIdNum,
                 item.deliveryType.trim(),
-                piId.trim().toUpperCase(),
                 storedLotNo.toUpperCase(),
                 storedPiId.toUpperCase(),
                 resolvedYarnCount.toUpperCase(),
