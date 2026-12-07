@@ -159,6 +159,27 @@ export const updateJobs = async (req: Request, res: Response) => {
             });
         }
 
+        const requestIdentities = new Set<string>();
+        for (const item of deliveries) {
+            const identity = JSON.stringify([
+                challanNoNum,
+                cleanToFactory,
+                cleanFromFactory,
+                yarnIdNum,
+                item.deliveryType.trim(),
+                piId.trim().toUpperCase(),
+                lotNo.trim().toUpperCase(),
+                cleanBatchNo.toUpperCase(),
+            ]);
+            if (requestIdentities.has(identity)) {
+                return res.status(409).json({
+                    type: "error",
+                    message: "The request contains duplicate delivery rows for the same PI, lot, batch and delivery type",
+                });
+            }
+            requestIdentities.add(identity);
+        }
+
         const deliveryTypes = new Set(deliveries.map((item) => item.deliveryType.trim()));
         const hasFactoryOptionalType = [...deliveryTypes].some((type) =>
             FACTORY_OPTIONAL_DELIVERY_TYPES.has(type)
