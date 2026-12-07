@@ -11,8 +11,8 @@ interface DeliveryItem {
 }
 
 interface UpdateJobsBody {
-    toFactory: string;
-    fromFactory: string;
+    toFactory?: string;
+    fromFactory?: string;
     date: string;
     challanNo: number;
     lotNo?: string;
@@ -33,6 +33,12 @@ const emitProgress = (event: string, payload: Record<string, unknown>) => {
     if (!io) return;
     io.emit(event, payload);
 };
+
+class DeliveryValidationError extends Error {
+    constructor(public failures: Array<Record<string, unknown>>) {
+        super("Delivery validation failed");
+    }
+}
 
 export const updateJobs = async (req: Request, res: Response) => {
     const requestStart = process.hrtime.bigint();
@@ -63,19 +69,89 @@ export const updateJobs = async (req: Request, res: Response) => {
             });
         }
 
+        const invalidDelivery = deliveries.find((item) =>
+            !item ||
+            typeof item.deliveryType !== "string" ||
+            !item.deliveryType.trim() ||
+            !Number.isFinite(Number(item.qty)) ||
+            Number(item.qty) <= 0
+        );
+        if (invalidDelivery) {
+            return res.status(400).json({
+                type: "error",
+                message: "Every delivery entry must contain a deliveryType and a positive quantity",
+            });
+        }
+
+        const yarnIdNum = Number(yarnId);
+        if (!Number.isSafeInteger(yarnIdNum) || yarnIdNum <= 0) {
+            return res.status(400).json({ type: "error", message: "Invalid or missing yarnId" });
+        }
+
+        const challanNoNum = Number(challanNo);
+        if (!Number.isSafeInteger(challanNoNum) || challanNoNum <= 0) {
+            return res.status(400).json({ type: "error", message: "Invalid challanNo" });
+        }
+
+        const deliveryDate = new Date(date);
+        if (Number.isNaN(deliveryDate.getTime())) {
+            return res.status(400).json({ type: "error", message: "Invalid date" });
+        }
+
+        const userId = Number(req.user?.userId);
+        if (!req.user || !Number.isSafeInteger(userId) || userId <= 0) {
+            return res.status(401).json({ type: "error", message: "Unauthorized" });
+        }
+
+        const checkYarnIfExist = await prisma.composition.findUnique({
+            where: { id: yarnIdNum },
+            select: {
+                id: true,
+                workOrderId: true,
+                orderType: true,
+                piId: true,
+                lotNo: true,
+                yarnCount: true,
+                yarnColors: {
+                    select: { piId: true, lotNo: true, yarnCount: true },
+                },
+            },
+        });
+
+        if (!checkYarnIfExist) {
+            return res.status(404).json({ type: "error", message: "Yarn not found" });
+        }
+
+        const resolvedWorkOrderId =
+            checkYarnIfExist.workOrderId ??
+            (queryWorkOrderId ? Number(queryWorkOrderId) : null);
+
+        if (resolvedWorkOrderId === null ||
+            resolvedWorkOrderId === undefined ||
+            !Number.isSafeInteger(Number(resolvedWorkOrderId))) {
+            return res.status(400).json({
+                type: "error",
+                message: "Work order not found for this yarn",
+            });
+        }
+
+        // Only yarn stock movements require PI + lot + count. Fabric-only
+        // deliveries (grey/finish/AOP/compacting) remain valid without them.
         const requiresYarnIdentity =
             checkYarnIfExist.orderType === "yarnDyeingOrder" ||
             deliveries.some((item) => /yarn/i.test(item.deliveryType));
 
-        const normalizedLot = typeof lotNo === "string" ? lotNo.trim().toUpperCase() : "";
-        const normalizedPi = typeof piId === "string" ? piId.trim().toUpperCase() : "";
-        const normalizedCount = typeof requestedYarnCount === "string" ? requestedYarnCount.trim().toUpperCase() : "";
-
-        let resolvedYarnCount = "";
         let storedLotNo = "NULL";
         let storedPiId = "NULL";
+        let resolvedYarnCount = "";
 
         if (requiresYarnIdentity) {
+            const normalizedLot = typeof lotNo === "string" ? lotNo.trim().toUpperCase() : "";
+            const normalizedPi = typeof piId === "string" ? piId.trim().toUpperCase() : "";
+            const normalizedCount = typeof requestedYarnCount === "string"
+                ? requestedYarnCount.trim().toUpperCase()
+                : "";
+
             if (!normalizedLot || !normalizedPi) {
                 return res.status(400).json({
                     type: "error",
@@ -100,8 +176,10 @@ export const updateJobs = async (req: Request, res: Response) => {
                 const compositionPi = (checkYarnIfExist.piId ?? "").trim().toUpperCase();
                 const compositionLot = (checkYarnIfExist.lotNo ?? "").trim().toUpperCase();
                 const compositionCount = (checkYarnIfExist.yarnCount ?? "").trim().toUpperCase();
+
                 if (!compositionPi || !compositionLot ||
-                    compositionPi !== normalizedPi || compositionLot !== normalizedLot ||
+                    compositionPi !== normalizedPi ||
+                    compositionLot !== normalizedLot ||
                     (normalizedCount && compositionCount !== normalizedCount)) {
                     return res.status(409).json({
                         type: "error",
@@ -111,8 +189,11 @@ export const updateJobs = async (req: Request, res: Response) => {
             }
 
             const bookingCounts = new Set(
-                bookingMatches.map((item) => (item.yarnCount ?? "").trim().toUpperCase()).filter(Boolean)
+                bookingMatches
+                    .map((item) => (item.yarnCount ?? "").trim().toUpperCase())
+                    .filter(Boolean)
             );
+
             resolvedYarnCount =
                 normalizedCount ||
                 [...bookingCounts][0] ||
@@ -159,8 +240,10 @@ export const updateJobs = async (req: Request, res: Response) => {
             : "NULL";
 
         const needsActualYdBatch = deliveries.some((item) =>
-            ["YARN RETURN FROM YARN DYE", "YARN RECEIVED FROM YARN DYE"].includes(item.deliveryType.trim().toUpperCase())
+            ["YARN RETURN FROM YARN DYE", "YARN RECEIVED FROM YARN DYE"]
+                .includes(item.deliveryType.trim().toUpperCase())
         );
+
         if (needsActualYdBatch && cleanBatchNo === "NULL") {
             return res.status(400).json({
                 type: "error",
@@ -176,22 +259,23 @@ export const updateJobs = async (req: Request, res: Response) => {
                 cleanFromFactory,
                 yarnIdNum,
                 item.deliveryType.trim(),
-                storedLotNo.toUpperCase(),
                 storedPiId.toUpperCase(),
+                storedLotNo.toUpperCase(),
                 resolvedYarnCount.toUpperCase(),
                 cleanBatchNo.toUpperCase(),
             ]);
+
             if (requestIdentities.has(identity)) {
                 return res.status(409).json({
                     type: "error",
-                    message: "The request contains duplicate delivery rows for the same PI, lot, batch and delivery type",
+                    message: "The request contains duplicate delivery rows for the same PI, lot, count, batch and delivery type",
                 });
             }
             requestIdentities.add(identity);
         }
 
-        // Do not create a challan until every validation has passed. Challan
-        // creation and all delivery rows are committed or rolled back together.
+        // All validations run before writes. Challan upsert and delivery rows
+        // commit atomically so a failed request cannot leave an empty challan.
         const dbWriteStart = process.hrtime.bigint();
         const result = await prisma.$transaction(async (tx) => {
             const validations = await Promise.all(
@@ -213,7 +297,10 @@ export const updateJobs = async (req: Request, res: Response) => {
             );
 
             const failures = validations
-                .map((validation, index) => ({ validation, deliveryType: deliveries[index]?.deliveryType ?? "Unknown" }))
+                .map((validation, index) => ({
+                    validation,
+                    deliveryType: deliveries[index]?.deliveryType ?? "Unknown",
+                }))
                 .filter((item) => !item.validation.success);
 
             if (failures.length) {
@@ -262,6 +349,7 @@ export const updateJobs = async (req: Request, res: Response) => {
                     select: { id: true },
                 }));
             }
+
             return { challanId: challan.id, inserted };
         }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
 
@@ -316,9 +404,3 @@ export const updateJobs = async (req: Request, res: Response) => {
         return res.status(500).json({ type: "error", message: "Internal server error" });
     }
 };
-
-class DeliveryValidationError extends Error {
-    constructor(public failures: Array<Record<string, unknown>>) {
-        super("Delivery validation failed");
-    }
-}
