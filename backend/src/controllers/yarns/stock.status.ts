@@ -522,6 +522,7 @@ export const yarnStockTable = async (
           id: true,
           piId: true,
           lotNo: true,
+          yarnCount: true,
           deliveryQty: true,
           deliveryType: true,
           deliveryDate: true,
@@ -563,7 +564,7 @@ export const yarnStockTable = async (
         clean(delivery.piId) ||
         clean(composition?.piId);
 
-      let yarnCount = clean(composition?.yarnCount);
+      let yarnCount = clean(delivery.yarnCount) || clean(composition?.yarnCount);
 
       if (lotNo && composition?.yarnColors?.length) {
         const matches = composition.yarnColors.filter(
@@ -577,8 +578,8 @@ export const yarnStockTable = async (
 
         // Never select matches[0]. A PI + lot can legitimately contain
         // multiple yarn counts, so only resolve an unambiguous count.
-        if (!yarnCount && distinctCounts.length === 1) yarnCount = distinctCounts[0];
-        if (!piNo && matches.length === 1) piNo = clean(matches[0].piId);
+        if (!yarnCount && distinctCounts.length === 1) yarnCount = distinctCounts[0] ?? "";
+        if (!piNo && matches.length === 1) piNo = clean(matches[0]?.piId);
       }
 
       return {
