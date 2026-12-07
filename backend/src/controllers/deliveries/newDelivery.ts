@@ -158,6 +158,16 @@ export const updateJobs = async (req: Request, res: Response) => {
             ? batchNo.trim()
             : "NULL";
 
+        const needsActualYdBatch = deliveries.some((item) =>
+            ["YARN RETURN FROM YARN DYE", "YARN RECEIVED FROM YARN DYE"].includes(item.deliveryType.trim().toUpperCase())
+        );
+        if (needsActualYdBatch && cleanBatchNo === "NULL") {
+            return res.status(400).json({
+                type: "error",
+                message: "Actual Y/D Batch No is required when receiving yarn back from yarn dyeing",
+            });
+        }
+
         const requestIdentities = new Set<string>();
         for (const item of deliveries) {
             const identity = JSON.stringify([
