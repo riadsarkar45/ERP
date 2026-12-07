@@ -39,7 +39,7 @@ const buildWhereClause = (
             hasRowLevelConditions = true;
         } else if (columnName === "manufacturingUnite") {
             rowLevelConditions.reconciliation = {
-                manufacturingUnite: { in: values }
+                manufacturingUnite: { in: values },
             };
             hasRowLevelConditions = true;
         }
@@ -48,7 +48,7 @@ const buildWhereClause = (
     // Deep filtering: Ensure a SINGLE row matches ALL row-level conditions simultaneously
     if (hasRowLevelConditions) {
         where.rows = {
-            some: rowLevelConditions
+            some: rowLevelConditions,
         };
     }
 
@@ -60,9 +60,9 @@ export const styleRequirements = async (req: Request, res: Response) => {
         const requestStart = process.hrtime.bigint();
 
         const { jobNo } = req.params as { jobNo: string | undefined };
-        const recon = req.query.reconciliation === 'true';
-        const isProd = req.query.productionSummary === 'true';
-        const style = req.query.styleRequirement === 'true';
+        const recon = req.query.reconciliation === "true";
+        const isProd = req.query.productionSummary === "true";
+        const style = req.query.styleRequirement === "true";
         const { filters: filtersParam } = req.query as { filters?: string };
 
         let filters: StyleFilters | undefined;
@@ -87,39 +87,43 @@ export const styleRequirements = async (req: Request, res: Response) => {
                 select: {
                     ...(isProd || recon || style
                         ? {
-                            buyerName: true,
-                            jobNo: true,
-                            poNo: true,
-                            hodDate: true,
-                        }
+                              buyerName: true,
+                              jobNo: true,
+                              poNo: true,
+                              hodDate: true,
+                          }
                         : {}),
                     processLoss: true,
                     styleNo: true,
                     salesContact: true,
-                    ...recon && {
+                    ...(recon && {
                         dateOfReconciliation: true,
-                    },
+                    }),
                     id: true,
                     rows: {
                         where: isProd
                             ? {
-                                orderQty: {
-                                    gt: 0,
-                                },
-                            }
+                                  orderQty: {
+                                      gt: 0,
+                                  },
+                              }
                             : {},
+                        // Stable order so report rows never shuffle between requests
+                        orderBy: { id: "asc" },
                         select: {
                             id: true,
-                            ...(isProd || recon || style ? {
-                                color: true,
-                                orderQty: true,
-                            }: {}),
+                            ...(isProd || recon || style
+                                ? {
+                                      color: true,
+                                      orderQty: true,
+                                  }
+                                : {}),
                             composition: true,
                             finishDia: true,
                             finishRequiredQty: true,
                             additional: true,
                             processLoss: true,
-                            ...recon && {
+                            ...(recon && {
                                 reconciliation: {
                                     select: {
                                         id: true,
@@ -143,24 +147,25 @@ export const styleRequirements = async (req: Request, res: Response) => {
                                         manufacturingUnite: true,
                                         sentForEmbellishment: true,
                                         receivedFromEmbellishment: true,
-                                    }
-                                }
-                            }
+                                    },
+                                },
+                            }),
                         },
                     },
                     ...(!isProd && {
                         workOrders: {
-                            where: {isCancelled: false},
+                            where: { isCancelled: false },
                             select: {
+                                id: true, // needed for the unlinked/warning report
                                 orderType: true,
                                 compositions: {
                                     select: {
-                                        color: true,
+                                        id: true,
                                         styleRequirementRowId: true,
+                                        color: true,
                                         composition: true,
                                         workOrderQty: true,
                                         additional: true,
-                                        id: true,
                                         deliveries: {
                                             select: {
                                                 deliveryType: true,
@@ -184,10 +189,10 @@ export const styleRequirements = async (req: Request, res: Response) => {
 
         return res.status(200).send({
             data: summaryData,
+            total,
             type: "success",
-            totalMs: totalMs
+            totalMs: totalMs,
         });
-
     } catch (error) {
         console.error(error);
         return res.status(500).json({
@@ -217,7 +222,7 @@ export const getGlanceFilterOptions = async (req: Request, res: Response) => {
         const filterableFields = new Set([
             ...DIRECT_FIELDS,
             ...ROWS_RELATION_FIELDS,
-            "manufacturingUnite"
+            "manufacturingUnite",
         ]);
 
         if (!filterableFields.has(columnName)) {
@@ -268,15 +273,15 @@ export const getGlanceFilterOptions = async (req: Request, res: Response) => {
                 where: {
                     styleRequirement: scopingWhere,
                     reconciliation: {
-                        isNot: null
-                    }
+                        isNot: null,
+                    },
                 },
                 select: {
                     reconciliation: {
                         select: {
-                            manufacturingUnite: true
-                        }
-                    }
+                            manufacturingUnite: true,
+                        },
+                    },
                 },
             });
 
@@ -287,8 +292,8 @@ export const getGlanceFilterOptions = async (req: Request, res: Response) => {
                         typeof value === "string" && value.trim().length > 0
                 );
 
-            // Remove duplicates and sort
-            values = Array.from(new Set(rawValues)).sort((a, b) => a.localeCompare(b));
+            // Remove duplicates
+            values = Array.from(new Set(rawValues));
         }
 
         values.sort((a, b) => a.localeCompare(b));

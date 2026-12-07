@@ -61,7 +61,8 @@ type CleanYarnColor = {
 };
 
 type CleanLine = {
-    styleRequirementRowId?: number;
+    // REQUIRED: the exact Style Requirement row this line belongs to.
+    styleRequirementRowId: number;
     composition: string;
     color: string;
     piNo: string;
@@ -167,11 +168,6 @@ const toNumber = (value: unknown): number | null => {
     }
 };
 
-const norm = (value: unknown): string => str(value).toLowerCase();
-
-const rowKey = (composition: unknown, color: unknown): string =>
-    `${norm(composition)}||${norm(color)}`;
-
 const stockKey = (
     piNo: string,
     lotNo: string,
@@ -230,6 +226,21 @@ function parseBody(body: CreateJobBody): CleanBody {
             );
         }
 
+        // The row id is the ONLY link to the Style Requirement row.
+        // Color / composition text is never used to find the row.
+        const rowId = Number(c.styleRequirementRowId);
+
+        if (
+            str(c.styleRequirementRowId) === "" ||
+            !Number.isInteger(rowId) ||
+            rowId <= 0
+        ) {
+            throw new HttpError(
+                400,
+                `${at}: styleRequirementRowId is required. Refresh the form and submit again.`
+            );
+        }
+
         const ydBatch = str(c.ydBatch);
 
         // Y/D Batch is supported only for knitting orders.
@@ -241,6 +252,7 @@ function parseBody(body: CreateJobBody): CleanBody {
         }
 
         const line: CleanLine = {
+            styleRequirementRowId: rowId,
             composition: str(c.composition),
             color: str(c.color),
             piNo: str(c.piNo),
@@ -254,19 +266,6 @@ function parseBody(body: CreateJobBody): CleanBody {
             yarnColors: [],
             yarnComposition: str(c.yarnComposition),
         };
-
-        if (str(c.styleRequirementRowId) !== "") {
-            const id = Number(c.styleRequirementRowId);
-
-            if (!Number.isInteger(id) || id <= 0) {
-                throw new HttpError(
-                    400,
-                    `${at}: invalid styleRequirementRowId`
-                );
-            }
-
-            line.styleRequirementRowId = id;
-        }
 
         for (const field of rule.requiredLineFields) {
             if (!line[field]) {
@@ -417,51 +416,25 @@ function parseBody(body: CreateJobBody): CleanBody {
     };
 }
 
-/* ------------------ STEP 2: MATCH STYLE REQUIREMENT ROWS ------------------ */
+/* ------------------ STEP 2: CHECK STYLE REQUIREMENT ROWS ------------------ */
 
-function matchRows(
-    rows: { id: number; composition: string; color: string }[],
+// ID ONLY. Every line must point to a row that belongs to THIS job's style
+// requirement. There is no matching by composition / color text.
+function checkRowIds(
+    rows: { id: number }[],
     lines: CleanLine[]
 ): number[] {
     const validIds = new Set(rows.map((r) => r.id));
-    const idByKey = new Map<string, number>();
-
-    for (const row of rows) {
-        const key = rowKey(row.composition, row.color);
-
-        if (!idByKey.has(key)) {
-            idByKey.set(key, row.id);
-        }
-    }
 
     return lines.map((line, i) => {
-        if (line.styleRequirementRowId !== undefined) {
-            if (!validIds.has(line.styleRequirementRowId)) {
-                throw new HttpError(
-                    400,
-                    `Composition ${i + 1}: styleRequirementRowId does not belong to this job's style requirement`
-                );
-            }
-
-            return line.styleRequirementRowId;
+        if (!validIds.has(line.styleRequirementRowId)) {
+            throw new HttpError(
+                400,
+                `Composition ${i + 1}: styleRequirementRowId ${line.styleRequirementRowId} does not belong to this job's style requirement`
+            );
         }
 
-        const matched = idByKey.get(
-            rowKey(line.composition, line.color)
-        );
-
-        if (matched !== undefined) {
-            return matched;
-        }
-
-        if (rows.length === 1) {
-            return rows[0]!.id;
-        }
-
-        throw new HttpError(
-            400,
-            `Composition ${i + 1}: no matching style requirement row found for "${line.composition}" / "${line.color}"`
-        );
+        return line.styleRequirementRowId;
     });
 }
 
@@ -693,8 +666,6 @@ export const createNewJob = async (
                         rows: {
                             select: {
                                 id: true,
-                                composition: true,
-                                color: true,
                             },
                             orderBy: {
                                 id: "asc",
@@ -717,7 +688,7 @@ export const createNewJob = async (
                     );
                 }
 
-                const rowIds = matchRows(
+                const rowIds = checkRowIds(
                     sr.rows,
                     data.lines
                 );
