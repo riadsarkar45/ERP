@@ -117,7 +117,7 @@ getRouters.get("/styles/:jobNo", responseTimeMonitor, apiLimiter, authenticate, 
 
 getRouters.get("/deliveries/:orderType", responseTimeMonitor, apiLimiter, authenticate, authorize("workOrders", ["workOrderDeliveries"]), deliveryDetail);
 
-getRouters.delete("/delete-delivery/:deliveryId", responseTimeMonitor, apiLimiter, authenticate, deleteChallanFromDelivery)
+getRouters.delete("/delete-delivery/:deliveryId", responseTimeMonitor, apiLimiter, authenticate, authorize("workOrders", ["workOrderDeliveries"]), deleteChallanFromDelivery)
 
 getRouters.get("/glance-report", responseTimeMonitor, apiLimiter, authenticate, GlanceReport);
 

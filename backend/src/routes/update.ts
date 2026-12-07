@@ -16,7 +16,7 @@ import { verifyChallanQty } from "../controllers/movements/verify.challan.qty";
 
 const updateRouters = express.Router();
 
-updateRouters.patch("/update-order", responseTimeMonitor, authenticate, updateJobs);
+updateRouters.patch("/update-order", responseTimeMonitor, authenticate, authorize("workOrders", ["workOrderDeliveries"]), updateJobs);
 
 updateRouters.patch("/update-audit/:auditId/:status", responseTimeMonitor, authenticate, updateAuditStatus);
 

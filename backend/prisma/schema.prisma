@@ -232,6 +232,7 @@ model deliveries {
   physicalReceivedQty Int      @default(0)
   lotNo               String?  @default("NULL")
   piId                String?  @default("NULL")
+  yarnCount           String?
   batchNo             String   @default("NULL")
 
   @@index([yarnCompId])

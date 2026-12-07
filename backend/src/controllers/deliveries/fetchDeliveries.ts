@@ -22,24 +22,20 @@ export const deliveryDetail = async (req: Request, res: Response) => {
                 select: {
                     composition: true,
                     id: true,
-                    ...(!isYarnDyeingOrder && {
-                        color: true,
-                        workOrderQty: true,
-                        yarnCount: true,
-                        lotNo: true,
-                        stichLength: true,
-                        piId: true,
-                    }),
-                    ...isYarnDyeingOrder && {
-                        yarnColors: {
-                            select: {
-                                color: true,
-                                qty: true,
-                                id: true,
-                                lotNo: true,
-                                yarnCount: true,
-
-                            }
+                    color: true,
+                    workOrderQty: true,
+                    yarnCount: true,
+                    lotNo: true,
+                    stichLength: true,
+                    piId: true,
+                    yarnColors: {
+                        select: {
+                            color: true,
+                            qty: true,
+                            id: true,
+                            lotNo: true,
+                            yarnCount: true,
+                            piId: true,
                         },
                     },
                     styleRequirementRow: {
