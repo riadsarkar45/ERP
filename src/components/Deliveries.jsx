@@ -684,6 +684,10 @@ const Deliveries = ({ deliveries, deliveryIssue, challanIssue, orderType, change
     if (!rowChangedField.deliveryQty || Number(rowChangedField.deliveryQty) <= 0) {
       return { error: `Please enter a valid Quantity for ${row.composition}` };
     }
+    const needsYdBatch = ["Yarn Return From Yarn Dye", "Yarn Received From Yarn Dye"].includes(rowChangedField.deliveryType);
+    if (needsYdBatch && !String(rowChangedField.batchNo || "").trim()) {
+      return { error: `Please enter the actual Y/D Batch No for ${row.composition}` };
+    }
 
     const parsedQty = Number(rowChangedField.deliveryQty);
     const parsedFinishQty = rowChangedField.finishReceivedQty ? Number(rowChangedField.finishReceivedQty) : 0;
@@ -739,6 +743,7 @@ const Deliveries = ({ deliveries, deliveryIssue, challanIssue, orderType, change
       piId: selectedIdentity.piId,
       lotNo: selectedIdentity.lotNo,
       yarnCount: selectedIdentity.yarnCount,
+      batchNo: needsYdBatch ? String(rowChangedField.batchNo).trim() : undefined,
       deliveryQty: parsedQty,
       finishReceivedQty: parsedFinishQty,
       deliveries: finalDeliveries,
