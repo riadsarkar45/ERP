@@ -131,7 +131,7 @@ export const calculateOrdersForStyleSummary = (styles: any[]) => {
                 (composition.deliveries ?? []).forEach((delivery: any) => {
                     const deliveryType = String(delivery.deliveryType ?? "Unknown")
                         .trim()
-                        .replace(/\\s+/g, "_");
+                        .replace(/\s+/g, "_");
                     const deliveryKey = `${orderType}_${deliveryType}`;
                     breakdown[deliveryKey] =
                         (breakdown[deliveryKey] ?? 0) + (Number(delivery.deliveryQty) || 0);
