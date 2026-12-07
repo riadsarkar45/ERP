@@ -27,6 +27,7 @@ export function challanValidation(
     deliveryType: string,
     lotNo: string,
     piId: string,
+    yarnCount: string,
     batchNo: string
 ): Promise<ChallanValidationResult>;
 
@@ -49,7 +50,8 @@ export async function challanValidation(
     yarnIdOrDeliveryType: number | string,
     deliveryTypeOrLotNo?: string,
     lotNoOrPiId?: string,
-    piIdOrBatchNo?: string,
+    piIdOrYarnCount?: string,
+    yarnCountOrBatchNo?: string,
     maybeBatchNo?: string
 ): Promise<ChallanValidationResult> {
     const hasTransaction = typeof txOrChallanNo !== "number";
@@ -62,7 +64,8 @@ export async function challanValidation(
     const yarnId = Number(hasTransaction ? yarnIdOrDeliveryType : fromFactoryOrYarnId);
     const deliveryType = String(hasTransaction ? deliveryTypeOrLotNo : yarnIdOrDeliveryType);
     const lotNo = hasTransaction ? lotNoOrPiId : undefined;
-    const piId = hasTransaction ? piIdOrBatchNo : undefined;
+    const piId = hasTransaction ? piIdOrYarnCount : undefined;
+    const yarnCount = hasTransaction ? yarnCountOrBatchNo : undefined;
     const batchNo = hasTransaction ? maybeBatchNo : undefined;
 
     const workOrder = await db.workOrder.findUnique({
@@ -100,6 +103,7 @@ export async function challanValidation(
     if (hasTransaction) {
         where.lotNo = lotNo ?? "";
         where.piId = piId ?? "";
+        where.yarnCount = yarnCount ?? "";
         where.batchNo = batchNo ?? "NULL";
     }
 
