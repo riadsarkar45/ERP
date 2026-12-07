@@ -325,6 +325,8 @@ const DeliveryRowInputs = ({
   const fromFactoryValue = rowChangedField.fromFactory ?? defaults.fromFactory;
 
   const factoryOptional = isFactoryOptional(rowChangedField.deliveryType);
+  const requiresYarnIdentity =
+    row.orderType === "yarnDyeingOrder" || /yarn/i.test(rowChangedField.deliveryType || "");
   const identityOptions = getStockIdentityOptions(row);
   const selectedIdentityIndex = identityOptions.findIndex((item) =>
     item.piId.toUpperCase() === String(rowChangedField.piId || "").trim().toUpperCase() &&
@@ -337,6 +339,7 @@ const DeliveryRowInputs = ({
 
   return (
     <div className="flex flex-wrap gap-2 items-end">
+      {requiresYarnIdentity && (
       <div className="flex flex-col gap-1 min-w-[15rem]">
         <span className="text-[9px] uppercase tracking-wider text-gray-400">PI / Lot / Yarn Count</span>
         <select
@@ -362,6 +365,7 @@ const DeliveryRowInputs = ({
           <span className="text-[10px] text-red-600">No PI / lot / count booking found</span>
         )}
       </div>
+      )}
 
       <div className="flex flex-col gap-1">
         <span className="text-[9px] uppercase tracking-wider text-gray-400">Qty</span>
@@ -667,6 +671,8 @@ const Deliveries = ({ deliveries, deliveryIssue, challanIssue, orderType, change
   const buildRowPayload = (row) => {
     const rowChangedField = changedField?.[row.yarnId] || {};
     const group = groupedRows[row.workOrderId];
+    const requiresYarnIdentity =
+      row.orderType === "yarnDyeingOrder" || /yarn/i.test(rowChangedField.deliveryType || "");
     const identityOptions = getStockIdentityOptions(row);
     const selectedIdentity = identityOptions.find((item) =>
       item.piId.toUpperCase() === String(rowChangedField.piId || "").trim().toUpperCase() &&
@@ -674,7 +680,7 @@ const Deliveries = ({ deliveries, deliveryIssue, challanIssue, orderType, change
       item.yarnCount.toUpperCase() === String(rowChangedField.yarnCount || "").trim().toUpperCase()
     ) || (identityOptions.length === 1 ? identityOptions[0] : null);
 
-    if (!selectedIdentity) {
+    if (requiresYarnIdentity && !selectedIdentity) {
       return { error: `Please select the correct PI, lot and yarn count for ${row.composition}` };
     }
 
@@ -740,9 +746,9 @@ const Deliveries = ({ deliveries, deliveryIssue, challanIssue, orderType, change
       date,
       challanNo,
       deliveryType: rowChangedField.deliveryType,
-      piId: selectedIdentity.piId,
-      lotNo: selectedIdentity.lotNo,
-      yarnCount: selectedIdentity.yarnCount,
+      piId: requiresYarnIdentity ? selectedIdentity?.piId : undefined,
+      lotNo: requiresYarnIdentity ? selectedIdentity?.lotNo : undefined,
+      yarnCount: requiresYarnIdentity ? selectedIdentity?.yarnCount : undefined,
       batchNo: needsYdBatch ? String(rowChangedField.batchNo).trim() : undefined,
       deliveryQty: parsedQty,
       finishReceivedQty: parsedFinishQty,
