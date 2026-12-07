@@ -405,9 +405,6 @@ const NewOrder = () => {
                 orderType: formData.orderType,
                 styleNo: styleData.styleNo,
                 compositions: rows.map((row) => ({
-                    // Preserve the exact Style Requirement row selected by the user.
-                    // Composition + color are not unique when duplicate rows exist.
-                    styleRequirementRowId: row.id,
                     composition: row.composition,
                     color: row.color,
                     orderQty: row.orderQty,
