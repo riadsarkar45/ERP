@@ -337,12 +337,14 @@ const clean = (value?: string | null): string =>
 const makeKey = (
   piNo: string,
   lotNo: string,
-  yarnCount: string
+  yarnCount: string,
+  batchNo = ""
 ): string =>
   JSON.stringify([
     normalize(piNo),
     normalize(lotNo),
     normalize(yarnCount),
+    normalize(batchNo),
   ]);
 
 const toDateString = (date: Date): string =>
@@ -356,6 +358,7 @@ type YarnStockRow = {
   yarnCount: string;
   composition: string;
   lot: string;
+  batchNo: string;
 
   received: number;
   returnSpinning: number;
@@ -523,6 +526,7 @@ export const yarnStockTable = async (
           piId: true,
           lotNo: true,
           yarnCount: true,
+          batchNo: true,
           deliveryQty: true,
           deliveryType: true,
           deliveryDate: true,
@@ -587,6 +591,7 @@ export const yarnStockTable = async (
         lotNo,
         piNo,
         yarnCount,
+        batchNo: clean(delivery.batchNo),
       };
     });
 
@@ -667,13 +672,15 @@ export const yarnStockTable = async (
     const getRow = (
       piNo: string,
       lotNo: string,
-      yarnCount: string
+      yarnCount: string,
+      batchNo = ""
     ): YarnStockRow => {
 
       const key = makeKey(
         piNo,
         lotNo,
-        yarnCount
+        yarnCount,
+        batchNo
       );
 
       let row = rows.get(key);
@@ -698,6 +705,7 @@ export const yarnStockTable = async (
           yarnCount,
           composition: "",
           lot: lotNo,
+          batchNo,
 
           received: 0,
           returnSpinning: 0,
@@ -825,11 +833,14 @@ export const yarnStockTable = async (
 
     for (const item of resolvedDeliveries) {
 
-      const { delivery, lotNo, piNo, yarnCount } = item;
+      const { delivery, lotNo, piNo, yarnCount, batchNo } = item;
       if (!lotNo || !piNo || !yarnCount) continue;
 
       const type = normalize(delivery.deliveryType);
-      const row = getRow(piNo, lotNo, yarnCount);
+      // Yarn returned from dyeing is a separate dyed-yarn stock bucket.
+      // Its batch comes from the actual deliveries record, never from a guess.
+      const stockBatchNo = type === RETURN_FROM_YARN_DYE ? batchNo : "";
+      const row = getRow(piNo, lotNo, yarnCount, stockBatchNo);
 
       if (type === DELIVERY_TO_KNITTING) {
 
