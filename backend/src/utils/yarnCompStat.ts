@@ -102,7 +102,6 @@ export const calculateOrdersForStyleSummary = (styles: any[]) => {
             // styleRequirementRowId links that composition to its exact
             // Style Requirement row. Never infer this link from text fields.
             (workOrder.compositions ?? []).forEach((composition: any) => {
-                const compositionId = Number(composition.id);
                 const styleRequirementRowId = Number(composition.styleRequirementRowId);
                 const rowIndex = Number.isInteger(styleRequirementRowId)
                     ? rowIndexById.get(styleRequirementRowId)
@@ -138,9 +137,6 @@ export const calculateOrdersForStyleSummary = (styles: any[]) => {
                         (breakdown[deliveryKey] ?? 0) + (Number(delivery.deliveryQty) || 0);
                 });
 
-                // Keep the composition primary key in diagnostics; it is the
-                // stable identity of this Work Order composition record.
-                void compositionId;
             });
         });
 
