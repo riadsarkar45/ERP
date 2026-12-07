@@ -10,8 +10,8 @@ interface MovementInput {
   quantity: number;
   date: Date;
   deliveryType: string;
-  lotNo: String;
-  yarnCount: String;
+  lotNo: string;
+  yarnCount: string;
 }
 
 interface UpdateInput {
@@ -144,6 +144,14 @@ const validateBody = (body: any): ValidationResult => {
         if (!isNonEmptyString(c.deliveryType)) errors.push(`${path}.changes.deliveryType cannot be empty`);
         else changes.deliveryType = c.deliveryType.trim();
       }
+      if (c.lotNo !== undefined) {
+        if (!isNonEmptyString(c.lotNo)) errors.push(`${path}.changes.lotNo cannot be empty`);
+        else changes.lotNo = c.lotNo.trim();
+      }
+      if (c.yarnCount !== undefined) {
+        if (!isNonEmptyString(c.yarnCount)) errors.push(`${path}.changes.yarnCount cannot be empty`);
+        else changes.yarnCount = c.yarnCount.trim();
+      }
 
       if (Object.keys(changes).length === 0) {
         errors.push(`${path}.changes has no valid fields`);
@@ -190,33 +198,49 @@ export const newYarnMovement = async (req: Request, res: Response) => {
   const { piNo, items } = validation.data;
 
   try {
-    // 1. Find the PO by PI number
-    const yarnPo = await prisma.yarnPoModel.findFirst({
+    // PI No alone may not identify a unique PO. Resolve it using the
+    // submitted yarnPoItems IDs and reject ambiguous matches rather than
+    // silently selecting the first PI record.
+    const candidatePos = await prisma.yarnPoModel.findMany({
       where: { piNo },
       select: { id: true },
     });
 
-    if (!yarnPo) {
+    if (!candidatePos.length) {
       throw new HttpError(404, `Yarn PO not found for PI No: ${piNo}`);
     }
 
-    // 2. Every compositionId must be an item of this PO
-    const poItems = await prisma.yarnPoItems.findMany({
-      where: { yarnPoId: yarnPo.id },
-      select: { id: true },
+    const candidatePoIds = candidatePos.map((po) => po.id);
+    const matchingItems = await prisma.yarnPoItems.findMany({
+      where: {
+        yarnPoId: { in: candidatePoIds },
+        id: { in: items.map((item) => item.compositionId) },
+      },
+      select: { id: true, yarnPoId: true },
     });
-    const validItemIds = new Set(poItems.map((x: any) => x.id));
-    const invalidIds = [
-      ...new Set(
-        items.map((x) => x.compositionId).filter((id) => !validItemIds.has(id))
-      ),
-    ];
+
+    const matchingPoIds = [...new Set(matchingItems.map((item) => item.yarnPoId))];
+    if (matchingPoIds.length !== 1) {
+      throw new HttpError(
+        409,
+        matchingPoIds.length === 0
+          ? `No submitted yarn item belongs to PI No: ${piNo}`
+          : `PI No: ${piNo} is ambiguous across multiple purchase records. Select the exact PI record before saving movements.`
+      );
+    }
+
+    const yarnPoId = matchingPoIds[0];
+    const matchingItemIds = new Set(
+      matchingItems.filter((item) => item.yarnPoId === yarnPoId).map((item) => item.id)
+    );
+    const invalidIds = items
+      .map((item) => item.compositionId)
+      .filter((id) => !matchingItemIds.has(id));
 
     if (invalidIds.length > 0) {
       throw new HttpError(
         400,
-        `compositionId [${invalidIds.join(", ")}] is not a yarn item of PI No: ${piNo}. ` +
-          `Valid item ids: [${[...validItemIds].join(", ")}]`
+        `Yarn item IDs [${invalidIds.join(", ")}] do not belong to the same PI purchase record.`
       );
     }
 
@@ -248,6 +272,8 @@ export const newYarnMovement = async (req: Request, res: Response) => {
           if (u.changes.quantity !== undefined) data.movementQty = u.changes.quantity;
           if (u.changes.date !== undefined) data.movementDate = u.changes.date;
           if (u.changes.deliveryType !== undefined) data.movementType = u.changes.deliveryType;
+          if (u.changes.lotNo !== undefined) data.lotNo = u.changes.lotNo;
+          if (u.changes.yarnCount !== undefined) data.yarnCount = u.changes.yarnCount;
 
           // Scoped by yarnPoItemsId so a challan from another PO can't be touched
           const result = await tx.spinningYarnMovement.updateMany({
