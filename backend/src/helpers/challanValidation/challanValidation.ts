@@ -97,9 +97,9 @@ export async function challanValidation(
     // their existing duplicate semantics; the new endpoint always scopes by
     // PI + lot + batch.
     if (hasTransaction) {
-        where.lotNo = lotNo;
-        where.piId = piId;
-        where.batchNo = batchNo;
+        where.lotNo = lotNo ?? "";
+        where.piId = piId ?? "";
+        where.batchNo = batchNo ?? "NULL";
     }
 
     const duplicate = await db.deliveries.findFirst({
