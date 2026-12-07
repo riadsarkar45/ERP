@@ -68,24 +68,11 @@ export const calculateYarnCompStat = (orders: any[]) => {
         }));
 };
 
-// ── Key helpers ──────────────────────────────────────────────
-// Normalize text so case, extra spaces and null/undefined never break matching
-const norm = (v: unknown): string =>
-    String(v ?? "")
-        .trim()
-        .toLowerCase()
-        .replace(/\s+/g, " ");
-
-const looseKey = (color: unknown, composition: unknown): string =>
-    `${norm(color)}|${norm(composition)}`;
-
-const fullKey = (
-    color: unknown,
-    composition: unknown,
-    additional: unknown
-): string => `${looseKey(color, composition)}|${norm(additional)}`;
-
-// ── Main ─────────────────────────────────────────────────────
+// ── Style Requirement summary ──────────────────────────────────
+// A StyleRequirementRow is identified ONLY by its primary key.
+// Color/composition text is descriptive data, not a unique identifier.
+// WorkOrder compositions already carry styleRequirementRowId, and each
+// composition's deliveries are loaded through the Composition relation.
 export const calculateOrdersForStyleSummary = (styles: any[]) => {
     return styles.map((s: any) => {
         const workOrders = s.workOrders ?? [];
@@ -103,98 +90,54 @@ export const calculateOrdersForStyleSummary = (styles: any[]) => {
             } as Record<string, any>;
         });
 
-        // Lookups: every key maps to a LIST of row indexes, so duplicates aren't lost
-        const rowIndexById = new Map<number | string, number>();
-        const rowsByFullKey = new Map<string, number[]>();
-        const rowsByLooseKey = new Map<string, number[]>();
-
-        const push = (m: Map<string, number[]>, k: string, i: number) => {
-            const arr = m.get(k);
-            if (arr) arr.push(i);
-            else m.set(k, [i]);
-        };
-
+        const rowIndexById = new Map<number, number>();
         rows.forEach((row: any, index: number) => {
-            rowIndexById.set(row.id, index);
-            push(rowsByFullKey, fullKey(row.color, row.composition, row.additional), index);
-            push(rowsByLooseKey, looseKey(row.color, row.composition), index);
+            rowIndexById.set(Number(row.id), index);
         });
 
-        // Resolves which row a work-order composition / yarn job belongs to
-        const resolveRowIndex = (
-            item: any,
-            color: unknown,
-            composition: unknown,
-            occurrenceCounter: Map<string, number>
-        ): number | undefined => {
-            // 1. Best: explicit FK. Editing color/composition can no longer break the link.
-            if (item.styleRequirementRowId != null) {
-                const byId = rowIndexById.get(item.styleRequirementRowId);
-                if (byId !== undefined) return byId;
-                // FK points to a row that isn't in this list -> fall through to text matching
-            }
+        workOrders.forEach((workOrder: any) => {
+            const orderType = workOrder.orderType || "Unknown";
 
-            // 2. Old data without FK: color + composition + additional
-            let candidates = rowsByFullKey.get(fullKey(color, composition, item.additional));
+            // Composition.id identifies the exact Work Order composition.
+            // styleRequirementRowId links that composition to its exact
+            // Style Requirement row. Never infer this link from text fields.
+            (workOrder.compositions ?? []).forEach((composition: any) => {
+                const styleRequirementRowId = Number(composition.styleRequirementRowId);
+                const rowIndex = Number.isInteger(styleRequirementRowId)
+                    ? rowIndexById.get(styleRequirementRowId)
+                    : undefined;
 
-            // 3. Fallback: color + composition only
-            if (!candidates?.length) {
-                candidates = rowsByLooseKey.get(looseKey(color, composition));
-            }
-            if (!candidates?.length) return undefined;
-            if (candidates.length === 1) return candidates[0];
+                if (rowIndex === undefined) {
+                    console.warn(
+                        "[calculateOrdersForStyleSummary] Skipping composition with missing/invalid Style Requirement link",
+                        {
+                            styleRequirementId: s.id,
+                            workOrderId: workOrder.id,
+                            compositionId: composition.id,
+                            styleRequirementRowId: composition.styleRequirementRowId ?? null,
+                            orderType,
+                        }
+                    );
+                    return;
+                }
 
-            // 4. Still ambiguous: nth item with this key -> nth duplicate row
-            const k = fullKey(color, composition, item.additional);
-            const n = occurrenceCounter.get(k) ?? 0;
-            occurrenceCounter.set(k, n + 1);
+                const breakdown = compBreakdown[rowIndex];
 
-            return candidates[Math.min(n, candidates.length - 1)];
-        };
+                const workOrderQty = Number(composition.workOrderQty) || 0;
+                const workOrderQtyKey = `${orderType}_workOrderQty`;
+                breakdown[workOrderQtyKey] =
+                    (breakdown[workOrderQtyKey] ?? 0) + workOrderQty;
 
-        workOrders.forEach((w: any) => {
-            const orderType = w.orderType || "Unknown";
-            // reset per work order, so each work order's compositions map to rows in order
-            const occurrence = new Map<string, number>();
-
-            // ── 1. Standard compositions ──
-            if (orderType !== "yarnDyeingOrder" && w.compositions) {
-                w.compositions.forEach((c: any) => {
-                    const idx = resolveRowIndex(c, c.color, c.composition, occurrence);
-                    if (idx === undefined) {
-                        console.warn(
-                            `[calculateOrdersForStyleSummary] styleReq id=${s.id}: no row for color="${c.color}" composition="${c.composition}" rowId=${c.styleRequirementRowId ?? "none"}`
-                        );
-                        return;
-                    }
-
-                    const breakdown = compBreakdown[idx];
-
-                    if (typeof c.workOrderQty === "number") {
-                        const wqKey = `${orderType}_workOrderQty`;
-                        breakdown[wqKey] = (breakdown[wqKey] ?? 0) + c.workOrderQty;
-                    }
-
-                    (c.deliveries ?? []).forEach((d: any) => {
-                        const t = String(d.deliveryType ?? "Unknown").replace(/\s+/g, "_");
-                        const deliveryKey = `${orderType}_${t}`;
-                        breakdown[deliveryKey] = (breakdown[deliveryKey] ?? 0) + (d.deliveryQty || 0);
-                    });
+                (composition.deliveries ?? []).forEach((delivery: any) => {
+                    const deliveryType = String(delivery.deliveryType ?? "Unknown")
+                        .trim()
+                        .replace(/\\s+/g, "_");
+                    const deliveryKey = `${orderType}_${deliveryType}`;
+                    breakdown[deliveryKey] =
+                        (breakdown[deliveryKey] ?? 0) + (Number(delivery.deliveryQty) || 0);
                 });
-            }
 
-            // ── 2. Yarn dyeing jobs ──
-            if (orderType === "yarnDyeingOrder" && w.yarnDyeingJobs) {
-                w.yarnDyeingJobs.forEach((yj: any) => {
-                    const idx = resolveRowIndex(yj, yj.bookingColor, yj.composition, occurrence);
-                    if (idx === undefined) return;
-
-                    if (typeof yj.qty === "number") {
-                        const wqKey = `${orderType}_workOrderQty`;
-                        compBreakdown[idx][wqKey] = (compBreakdown[idx][wqKey] ?? 0) + yj.qty;
-                    }
-                });
-            }
+            });
         });
 
         const { workOrders: _workOrders, ...rest } = s;
