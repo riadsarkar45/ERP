@@ -99,8 +99,11 @@ const validateBody = (body: any): ValidationResult => {
       if (!Number.isFinite(quantity) || quantity <= 0) errors.push(`${path}.quantity must be greater than 0`);
       if (!date) errors.push(`${path}.date is invalid`);
       if (!isNonEmptyString(m?.deliveryType)) errors.push(`${path}.deliveryType is required`);
+      if (!isNonEmptyString(m?.lotNo)) errors.push(`${path}.lotNo is required`);
+      if (!isNonEmptyString(m?.yarnCount)) errors.push(`${path}.yarnCount is required`);
 
-      if (challanNo !== null && date) {
+      if (challanNo !== null && date &&
+          isNonEmptyString(m?.lotNo) && isNonEmptyString(m?.yarnCount)) {
         added.push({
           challanNo,
           quantity,
