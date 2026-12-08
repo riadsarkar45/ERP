@@ -195,7 +195,7 @@ export const styleRequirements = async (req: Request, res: Response) => {
             data: summaryData,
             total,
             type: "success",
-            totalMs: totalMs,
+            totalMs: `${totalMs / 1000}s`,
         });
     } catch (error) {
         console.error(error);
