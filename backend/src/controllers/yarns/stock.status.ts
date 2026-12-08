@@ -210,8 +210,20 @@ export const stockStatus = async (req: Request, res: Response) => {
         // 5. Assignment balance
         // --------------------------------------------------
 
-        // Assign balance = physical stock - assigned qty
-        const assignBalance = Number(totalStock) - assignedQty;
+        // Assign balance = the yarn still free to assign
+        //   received - return to spinning - assigned qty
+        //   + return from knitting + return from yarn dye
+        // - Nothing assigned yet: assign balance = physical stock.
+        // - Assigning a qty reduces the assign balance by that qty.
+        // - A delivery reduces the physical stock only (not the assign balance).
+        // - A return from the factory increases both the physical stock and
+        //   the assign balance.
+        const assignBalance =
+            spinningReceived -
+            spinningReturned -
+            assignedQty +
+            stockYarnReturned +
+            stockYarnDyeReturned;
 
         const reservedQty = Math.max(assignBalance, 0);
 
@@ -967,11 +979,18 @@ export const yarnStockTable = async (
 
           openingStock,
 
+          // Assign balance = the yarn still free to assign
+          //   (received + opening stock) - return to spinning - assign qty
+          //   + return from knitting + return from yarn dye
+          // A delivery does NOT change it; a return from the factory
+          // increases it.
           assignBalance: round2(
             received +
             openingStock -
             returnSpinning -
-            assignQty
+            assignQty +
+            returnFromKnitting +
+            returnFromYd
           ),
 
           deliveryKnitting,
