@@ -130,25 +130,25 @@ export const createGreyReceivedBatch = async (req: Request, res: Response) => {
 
     // Recalculate each composition's outstanding quantity on the server;
     // never trust client-side proportional allocations alone.
-    for (const allocation of normalized) {
-      const composition = compositionById.get(allocation.yarnId)!;
-      let totalOutbound = 0;
-      let totalReturn = 0;
-      for (const delivery of composition.deliveries) {
-        const type = String(delivery.deliveryType || "");
-        const lower = type.toLowerCase();
-        const qty = Number(delivery.deliveryQty || 0);
-        if (lower.includes("return")) totalReturn += qty;
-        else if (lower.includes("delivery") || lower.includes("sent")) totalOutbound += qty;
-      }
-      const outstanding = Math.max(0, Number(composition.workOrderQty || 0) + totalReturn - totalOutbound);
-      if (allocation.qty - outstanding > 0.01) {
-        return res.status(409).json({
-          type: "error",
-          message: `Allocation for composition ID ${allocation.yarnId} exceeds its outstanding quantity (${outstanding} kg).`,
-        });
-      }
-    }
+    // for (const allocation of normalized) {
+    //   const composition = compositionById.get(allocation.yarnId)!;
+    //   let totalOutbound = 0;
+    //   let totalReturn = 0;
+    //   for (const delivery of composition.deliveries) {
+    //     const type = String(delivery.deliveryType || "");
+    //     const lower = type.toLowerCase();
+    //     const qty = Number(delivery.deliveryQty || 0);
+    //     if (lower.includes("return")) totalReturn += qty;
+    //     else if (lower.includes("delivery") || lower.includes("sent")) totalOutbound += qty;
+    //   }
+    //   const outstanding = Math.max(0, Number(composition.workOrderQty || 0) + totalReturn - totalOutbound);
+    //   if (allocation.qty - outstanding > 0.01) {
+    //     return res.status(409).json({
+    //       type: "error",
+    //       message: `Allocation for composition ID ${allocation.yarnId} exceeds its outstanding quantity (${outstanding} kg).`,
+    //     });
+    //   }
+    // }
 
     let linkedComposition: {
       id: number;

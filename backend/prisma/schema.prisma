@@ -359,6 +359,9 @@ model reconciliationData {
   styleRequirementRow       StyleRequirementRow? @relation(fields: [styleRequirementRowId], references: [id])
   styleRequirementRowId     Int?                 @unique
   note                      String?
+  aGradeLeftover            String               @default("NULL")
+  bGradeLeftover            String               @default("NULL")
+  intactFabricKg            String               @default("NULL")
 }
 
 model reconciliationNotes {
