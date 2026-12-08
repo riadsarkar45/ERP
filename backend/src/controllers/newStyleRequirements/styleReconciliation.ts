@@ -18,16 +18,13 @@ interface TrailingRowInput {
     sentForEmbellishment?: number | string;
     receivedFromEmbellishment?: number | string;
     manufacturingUnite?: string | null;
-    // FIXED: these three were computed client-side (buildJobPayload rounds
-    // them via calculateFormula) and sent on every save, but were never in
-    // REQUIRED_NUMERIC_KEYS / OPTIONAL_NUMERIC_KEYS, so the row-processing
-    // loop never picked them up — they were silently dropped every time.
     cadConsumption?: number | string;
     plannedCuttingQty?: number | string;
     plannedLeftOverQty?: number | string;
-    // FIXED: remarks is a string field the frontend sends per row; it was
-    // also missing from both key lists (which only ever handled numbers),
-    // so remarks never made it into the upsert `data` object either.
+    aGradeLeftover?: string | null;
+    bGradeLeftover?: string | null;
+    intactFabricKg?: string | null;
+    note?: string | null;
     remarks?: string | null;
 }
 
@@ -51,19 +48,18 @@ const OPTIONAL_NUMERIC_KEYS = [
     "receivedFromEmbellishment",
 ] as const;
 
-// FIXED: new list for the persisted formula fields (cadConsumption,
-// plannedCuttingQty, plannedLeftOverQty). Treated as numeric/optional —
-// same conversion as OPTIONAL_NUMERIC_KEYS — because the frontend already
-// rounds them before sending, but a row may still omit them.
 const FORMULA_NUMERIC_KEYS = [
     "cadConsumption",
     "plannedCuttingQty",
     "plannedLeftOverQty",
 ] as const;
 
-type RequiredNumericKey = (typeof REQUIRED_NUMERIC_KEYS)[number];
-type OptionalNumericKey = (typeof OPTIONAL_NUMERIC_KEYS)[number];
-type FormulaNumericKey = (typeof FORMULA_NUMERIC_KEYS)[number];
+const STRING_KEYS = [
+    "manufacturingUnite",
+    "aGradeLeftover",
+    "bGradeLeftover",
+    "intactFabricKg",
+] as const;
 
 const toNumber = (raw: unknown): number | null => {
     if (raw === "" || raw == null) return 0;
@@ -73,8 +69,7 @@ const toNumber = (raw: unknown): number | null => {
 
 const toStringOrNull = (raw: unknown): string | null => {
     if (raw == null) return null;
-    const s = String(raw).trim();
-    return s === "" ? "" : s;
+    return String(raw).trim();
 };
 
 export const styleReconciliation = async (req: Request, res: Response) => {
@@ -100,11 +95,12 @@ export const styleReconciliation = async (req: Request, res: Response) => {
 
         const validRowIds = new Set(job.rows.map((r) => r.id));
 
-        const { rows, notes, dateOfReconciliation } = req.body as {
+        const { rows, dateOfReconciliation } = req.body as {
             rows: TrailingRowInput[];
-            notes?: string | null;
             dateOfReconciliation?: string | null;
         };
+
+        console.log(req.body, "req body");
 
         if (!Array.isArray(rows) || rows.length === 0) {
             return res.status(400).json({ message: "rows array is required and cannot be empty" });
@@ -116,40 +112,28 @@ export const styleReconciliation = async (req: Request, res: Response) => {
         for (const row of rows) {
             const rowId = Number(row.styleRequirementRowId);
             if (!Number.isFinite(rowId) || !validRowIds.has(rowId)) {
-                // Skip rows that don't belong to this job / are invalid ids
                 continue;
             }
 
             const data: Record<string, number | string | null> = {};
 
-            for (const key of REQUIRED_NUMERIC_KEYS as readonly RequiredNumericKey[]) {
+            for (const key of REQUIRED_NUMERIC_KEYS) {
                 const num = toNumber(row[key]);
                 if (num !== null) data[key] = num;
             }
 
-            for (const key of OPTIONAL_NUMERIC_KEYS as readonly OptionalNumericKey[]) {
+            for (const key of [...OPTIONAL_NUMERIC_KEYS, ...FORMULA_NUMERIC_KEYS]) {
                 if (row[key] === undefined) continue;
                 const num = toNumber(row[key]);
                 if (num !== null) data[key] = num;
             }
 
-            // FIXED: previously missing entirely — cadConsumption,
-            // plannedCuttingQty, plannedLeftOverQty now actually get written.
-            for (const key of FORMULA_NUMERIC_KEYS as readonly FormulaNumericKey[]) {
+            for (const key of STRING_KEYS) {
                 if (row[key] === undefined) continue;
-                const num = toNumber(row[key]);
-                if (num !== null) data[key] = num;
+                data[key] = toStringOrNull(row[key]);
             }
 
-            // FIXED: previously missing entirely — manufacturingUnite and
-            // remarks now actually get written (as strings, not run through
-            // toNumber, which would have turned them into NaN/null anyway).
-            // NOTE: the Prisma column is `note`, not `remarks` — the error
-            // log's "Available options" list confirmed this — so the
-            // frontend's `remarks` field is mapped to `note` here.
-            if (row.manufacturingUnite !== undefined) {
-                data.manufacturingUnite = toStringOrNull(row.manufacturingUnite);
-            }
+            // frontend sends `remarks`, the Prisma column is `note`
             if (row.remarks !== undefined) {
                 data.note = toStringOrNull(row.remarks);
             }
