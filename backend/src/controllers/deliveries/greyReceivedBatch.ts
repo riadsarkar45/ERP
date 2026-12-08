@@ -193,9 +193,9 @@ export const createGreyReceivedBatch = async (req: Request, res: Response) => {
       const linkedOutstanding = Math.max(0, Number((await prisma.composition.findUnique({
         where: { id: linkedYarnId }, select: { workOrderQty: true },
       }))?.workOrderQty || 0) + linkedReturns - linkedOutbound);
-      if (linkedQty - linkedOutstanding > 0.01) {
-        return res.status(409).json({ type: "error", message: `Linked Dyeing Grey Delivery exceeds outstanding quantity (${linkedOutstanding} kg).` });
-      }
+      // if (linkedQty - linkedOutstanding > 0.01) {
+      //   return res.status(409).json({ type: "error", message: `Linked Dyeing Grey Delivery exceeds outstanding quantity (${linkedOutstanding} kg).` });
+      // }
       const linkedValidation = await challanValidation(
         challanNoNum, String(linkedWorkOrderId), toFactory, fromFactory, linkedYarnId, "Grey Delivery"
       );
