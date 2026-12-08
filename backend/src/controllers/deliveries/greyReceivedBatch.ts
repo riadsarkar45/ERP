@@ -21,6 +21,14 @@ interface LinkedGreyDelivery {
   piId?: string;
 }
 
+// Prisma's default interactive transaction timeout is 5000 ms, which is too
+// short for a batch with several allocations (P2028 "Transaction already closed").
+const TRANSACTION_OPTIONS = {
+  isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+  maxWait: 10000, // max time to wait for a free connection
+  timeout: 30000, // max time the transaction may run
+} as const;
+
 export const createGreyReceivedBatch = async (req: Request, res: Response) => {
   try {
     const userId = Number(req.user?.userId);
@@ -154,6 +162,7 @@ export const createGreyReceivedBatch = async (req: Request, res: Response) => {
       id: number;
       workOrderId: number;
       orderType: string;
+      workOrderQty: number | null;
       workOrder: { id: number; orderType: string; factoryName: string | null };
       deliveries: { deliveryType: string | null; deliveryQty: number | null }[];
     } | null = null;
@@ -168,10 +177,11 @@ export const createGreyReceivedBatch = async (req: Request, res: Response) => {
         return res.status(400).json({ type: "error", message: "Invalid linked Dyeing Grey Delivery details or quantity." });
       }
 
+      // One query (workOrderQty is selected here, so no second lookup is needed).
       linkedComposition = await prisma.composition.findUnique({
         where: { id: linkedYarnId },
         select: {
-          id: true, workOrderId: true, orderType: true,
+          id: true, workOrderId: true, orderType: true, workOrderQty: true,
           workOrder: { select: { id: true, orderType: true, factoryName: true } },
           deliveries: { select: { deliveryType: true, deliveryQty: true } },
         },
@@ -190,9 +200,7 @@ export const createGreyReceivedBatch = async (req: Request, res: Response) => {
         if (type.includes("return")) linkedReturns += qty;
         else if (type.includes("delivery") || type.includes("sent")) linkedOutbound += qty;
       }
-      const linkedOutstanding = Math.max(0, Number((await prisma.composition.findUnique({
-        where: { id: linkedYarnId }, select: { workOrderQty: true },
-      }))?.workOrderQty || 0) + linkedReturns - linkedOutbound);
+      const linkedOutstanding = Math.max(0, Number(linkedComposition.workOrderQty || 0) + linkedReturns - linkedOutbound);
       // if (linkedQty - linkedOutstanding > 0.01) {
       //   return res.status(409).json({ type: "error", message: `Linked Dyeing Grey Delivery exceeds outstanding quantity (${linkedOutstanding} kg).` });
       // }
@@ -241,83 +249,92 @@ export const createGreyReceivedBatch = async (req: Request, res: Response) => {
       });
     }
 
-    let created: { challanId: number; records: { id: number; yarnId: number; deliveryQty: number }[] };
+    // Everything that can be computed before the transaction is computed here,
+    // so the transaction itself only does the minimum database work.
+    const deliveryMonth = deliveryDate.toLocaleString("en-US", { month: "long" });
+    const linkedYarnIdNum = linkedDelivery ? Number(linkedDelivery.yarnId) : null;
+
+    let created: { challanId: number; records: { id: number; yarnId: number | null; deliveryQty: number | null }[] };
     try {
       created = await prisma.$transaction(async (tx) => {
-        // Recheck duplicate challans inside a serializable transaction to reduce
+        // Recheck duplicate challans inside the serializable transaction to reduce
         // the chance of concurrent submissions creating duplicate movements.
-        for (const allocation of normalized) {
-          const duplicate = await tx.deliveries.findFirst({
-            where: {
-              challanNo: challanNoNum,
-              toFactory,
-              fromFactory,
-              yarnId: allocation.yarnId,
-              deliveryType,
-            },
-            select: { id: true },
-          });
-          if (duplicate) {
-            throw new Error(`GREY_RECEIVED_DUPLICATE:${allocation.yarnId}`);
-          }
+        // ONE query for all allocations (was one query per allocation).
+        const duplicate = await tx.deliveries.findFirst({
+          where: {
+            challanNo: challanNoNum,
+            toFactory,
+            fromFactory,
+            deliveryType,
+            yarnId: { in: compositionIds },
+          },
+          select: { yarnId: true },
+        });
+        if (duplicate) {
+          throw new Error(`GREY_RECEIVED_DUPLICATE:${duplicate.yarnId}`);
         }
 
-        if (linkedDelivery) {
+        if (linkedYarnIdNum !== null) {
           const duplicateLinked = await tx.deliveries.findFirst({
             where: {
               challanNo: challanNoNum, toFactory, fromFactory,
-              yarnId: Number(linkedDelivery.yarnId), deliveryType: "Grey Delivery",
+              yarnId: linkedYarnIdNum, deliveryType: "Grey Delivery",
             },
             select: { id: true },
           });
-          if (duplicateLinked) throw new Error(`GREY_DELIVERY_DUPLICATE:${linkedDelivery.yarnId}`);
+          if (duplicateLinked) throw new Error(`GREY_DELIVERY_DUPLICATE:${linkedYarnIdNum}`);
         }
 
         const challan = await tx.challan.upsert({
-        where: {
-          challanNo_toFactory_fromFactory: {
-            challanNo: challanNoNum,
-            toFactory,
-            fromFactory,
+          where: {
+            challanNo_toFactory_fromFactory: {
+              challanNo: challanNoNum,
+              toFactory,
+              fromFactory,
+            },
           },
-        },
-        update: {},
-        create: { challanNo: challanNoNum, challanDate: deliveryDate, toFactory, fromFactory },
-        select: { id: true },
-      });
+          update: {},
+          create: { challanNo: challanNoNum, challanDate: deliveryDate, toFactory, fromFactory },
+          select: { id: true },
+        });
 
-      const records = await Promise.all(normalized.map((allocation) =>
-        tx.deliveries.create({
-          data: {
-            deliveryDate,
-            deliveryMonth: deliveryDate.toLocaleString("en-US", { month: "long" }),
-            challanNo: challanNoNum,
-            challanId: challan.id,
-            deliveryQty: allocation.qty,
-            deliveryType,
-            yarnId: allocation.yarnId,
-            fromFactory,
-            toFactory,
-            yarnCompId: allocation.yarnId,
-            createdBy: userId,
-            lotNo: allocation.lotNo,
-            piId: allocation.piId,
-          } satisfies Prisma.deliveriesUncheckedCreateInput,
-          select: { id: true, yarnId: true, deliveryQty: true },
-        })
-      ));
+        // Sequential writes on purpose: a transaction uses ONE connection, so
+        // Promise.all gives no speed-up and only queues the queries.
+        const records: { id: number; yarnId: number | null; deliveryQty: number | null }[] = [];
 
-        if (linkedDelivery) {
+        for (const allocation of normalized) {
+          const record = await tx.deliveries.create({
+            data: {
+              deliveryDate,
+              deliveryMonth,
+              challanNo: challanNoNum,
+              challanId: challan.id,
+              deliveryQty: allocation.qty,
+              deliveryType,
+              yarnId: allocation.yarnId,
+              fromFactory,
+              toFactory,
+              yarnCompId: allocation.yarnId,
+              createdBy: userId,
+              lotNo: allocation.lotNo,
+              piId: allocation.piId,
+            } satisfies Prisma.deliveriesUncheckedCreateInput,
+            select: { id: true, yarnId: true, deliveryQty: true },
+          });
+          records.push(record);
+        }
+
+        if (linkedDelivery && linkedYarnIdNum !== null) {
           const linkedRecord = await tx.deliveries.create({
             data: {
               deliveryDate,
-              deliveryMonth: deliveryDate.toLocaleString("en-US", { month: "long" }),
+              deliveryMonth,
               challanNo: challanNoNum,
               challanId: challan.id,
               deliveryQty: totalQty,
               deliveryType: "Grey Delivery",
-              yarnId: Number(linkedDelivery.yarnId),
-              yarnCompId: Number(linkedDelivery.yarnId),
+              yarnId: linkedYarnIdNum,
+              yarnCompId: linkedYarnIdNum,
               fromFactory,
               toFactory,
               createdBy: userId,
@@ -330,7 +347,7 @@ export const createGreyReceivedBatch = async (req: Request, res: Response) => {
         }
 
         return { challanId: challan.id, records };
-      }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+      }, TRANSACTION_OPTIONS);
     } catch (transactionError) {
       const message = transactionError instanceof Error ? transactionError.message : "";
       if (message.startsWith("GREY_DELIVERY_DUPLICATE:")) {
@@ -348,14 +365,27 @@ export const createGreyReceivedBatch = async (req: Request, res: Response) => {
           message: "A concurrent delivery changed this composition. Refresh the delivery list and try again.",
         });
       }
+      if ((transactionError as { code?: string })?.code === "P2028") {
+        return res.status(503).json({
+          type: "error",
+          message: "The database took too long to save this batch. Nothing was saved. Please try again.",
+        });
+      }
       throw transactionError;
     }
 
-    for (const record of created.records) {
-      Promise.resolve(generatePdfChallan(record.yarnId, record.id, userId)).catch((error: unknown) =>
-        console.error("Grey Received batch PDF generation failed:", error)
-      );
-    }
+    // PDF generation runs AFTER the transaction, one at a time in the background,
+    // so it never slows the response or competes for database connections.
+    void (async () => {
+      for (const record of created.records) {
+        if (record.yarnId === null) continue;
+        try {
+          await generatePdfChallan(record.yarnId, record.id, userId);
+        } catch (error: unknown) {
+          console.error("Grey Received batch PDF generation failed:", error);
+        }
+      }
+    })();
 
     try {
       getIO()?.emit("delivery:created", {
