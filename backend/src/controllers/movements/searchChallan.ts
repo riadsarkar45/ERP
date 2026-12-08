@@ -163,6 +163,7 @@ export const searchChallans = async (req: Request, res: Response) => {
                 orderType: dbOrderType,
                 OR: whereConditions,
             },
+            
             select: {
                 composition: true,
                 color: true,
