@@ -54,6 +54,7 @@ import { quarterlyDetail, quarterlyMonths, quarterlySummary } from "../controlle
 import { verifyChallanQty } from "../controllers/movements/verify.challan.qty";
 import { stockStatus, yarnStockTable } from "../controllers/yarns/stock.status";
 import { getLotsAndYarnCounts } from "../controllers/yarns/get.lots.for.work.order";
+// import { getLotsAndYarnCounts } from "../controllers/yarns/get.lots.for.work.order";
 
 const getRouters = express.Router();
 
@@ -324,7 +325,7 @@ getRouters.get(
 
 getRouters.get(
   "/lots-work-orders/:orderType", responseTimeMonitor, authenticate,
-  getLotsAndYarnCounts
+  getLotsAndYarnCounts 
 );
 getRouters.get(
   "/yarn-stock", responseTimeMonitor,

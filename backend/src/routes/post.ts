@@ -20,6 +20,7 @@ import { addProcessTypes } from "../controllers/contractualJob/addProcessTypes";
 import { newAssetItem } from "../controllers/fix-assets/new-asset.item";
 import { yarnDyeDeliveries } from "../controllers/deliveries/yarn.dye.deliveries";
 import { createGreyReceivedBatch } from "../controllers/deliveries/greyReceivedBatch";
+import { savePettyCashReport } from "../controllers/petty.cash/SavePettyCash";
 
 const router = express.Router();
 
@@ -70,6 +71,8 @@ router.post("/new-asset-items", responseTimeMonitor, authenticate, newAssetItem)
 router.post("/yarn-dye-deliveries", authenticate, yarnDyeDeliveries);
 
 router.post("/grey-received-batch", responseTimeMonitor, authenticate, createGreyReceivedBatch);
+
+router.post("/save-petty-cash", responseTimeMonitor, authenticate, savePettyCashReport);
 
 
 export default router;

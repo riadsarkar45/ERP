@@ -593,3 +593,48 @@ model fixAsset {
   workingStation String   @default("NULL")
   to             String   @default("NULL")
 }
+
+model PettyCashReport {
+  id             Int      @id @default(autoincrement())
+  date           DateTime @unique @db.Date
+  openingBalance Decimal? @db.Decimal(14, 2)
+
+  cashReceived PettyCashCashReceived[]
+  expenses     PettyCashExpense[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("petty_cash_reports")
+}
+
+model PettyCashCashReceived {
+  id       Int     @id @default(autoincrement())
+  reportId Int
+  amount   Decimal @db.Decimal(14, 2)
+  comments String?
+
+  report PettyCashReport @relation(fields: [reportId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([reportId])
+  @@map("petty_cash_cash_received")
+}
+
+model PettyCashExpense {
+  id       Int     @id @default(autoincrement())
+  reportId Int
+  head     String
+  amount   Decimal @db.Decimal(14, 2)
+  comments String?
+
+  report PettyCashReport @relation(fields: [reportId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([reportId])
+  @@map("petty_cash_expenses")
+}

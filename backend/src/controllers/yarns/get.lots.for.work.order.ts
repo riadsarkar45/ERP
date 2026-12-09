@@ -1,4 +1,3 @@
-
 import type { Request, Response } from "express";
 import prisma from "../../database/prismaClient/prisma";
 
@@ -188,6 +187,12 @@ const workOrderFilter = (orderType?: string) => ({
 // LINE HELPERS
 // -----------------------------------------------------------------------------
 
+// A composition's quantity is counted ONCE:
+// - if its yarn colors carry quantity, the colors' quantities are used and the
+//   composition's own workOrderQty is NOT added again (it would double count);
+// - otherwise the composition's workOrderQty is used.
+// The composition's own lot is still returned (qty 0 when colors carry the qty)
+// so lot identification keeps working.
 const toLines = (c: CompLike): Line[] => {
     const rowId = rowIdOf(c);
 
@@ -222,9 +227,17 @@ const toLines = (c: CompLike): Line[] => {
         });
     };
 
-    push(c.lotNo, c.yarnCount, c.piId, c.workOrderQty);
+    const colors = c.yarnColors ?? [];
+    const colorsCarryQty = colors.some((color) => Number(color.qty) > 0);
 
-    for (const color of c.yarnColors ?? []) {
+    push(
+        c.lotNo,
+        c.yarnCount,
+        c.piId,
+        colorsCarryQty ? 0 : c.workOrderQty
+    );
+
+    for (const color of colors) {
         push(color.lotNo, color.yarnCount, color.piId, color.qty);
     }
 
@@ -275,6 +288,42 @@ const findBaseOrderType = (comps: JobComp[]): string | null => {
     return best?.type ?? null;
 };
 
+// Owner of the quantity inside a group: the base type when a knitting / yarn
+// dyeing order exists, otherwise the earliest order of any type.
+const findOwnerOrderType = (comps: JobComp[]): string | null => {
+    const base = findBaseOrderType(comps);
+
+    if (base) return base;
+
+    let best: {
+        type: string;
+        time: number;
+        id: number;
+    } | null = null;
+
+    for (const c of comps) {
+        const wo = c.workOrder;
+
+        if (!wo) continue;
+
+        const time = new Date(wo.createdAt).getTime();
+
+        if (
+            !best ||
+            time < best.time ||
+            (time === best.time && wo.id < best.id)
+        ) {
+            best = {
+                type: wo.orderType,
+                time,
+                id: wo.id,
+            };
+        }
+    }
+
+    return best?.type ?? null;
+};
+
 // -----------------------------------------------------------------------------
 // 0. PI + YARN COMPOSITION LOOKUP
 // -----------------------------------------------------------------------------
@@ -288,7 +337,10 @@ const getPiLookup = async (): Promise<PiLookup> => {
     const grouped = await prisma.spinningYarnMovement.groupBy({
         by: ["yarnPoItemsId", "lotNo", "yarnCount"],
         where: {
-            movementType: MOVEMENT_TYPES.IN,
+            movementType: {
+                equals: MOVEMENT_TYPES.IN,
+                mode: "insensitive",
+            },
             yarnPoItemsId: { not: null },
         },
         _sum: {
@@ -552,12 +604,20 @@ const getRawYarnInventory = async (
                 "movementType",
             ],
             where: {
-                movementType: {
-                    in: [
-                        MOVEMENT_TYPES.IN,
-                        MOVEMENT_TYPES.OUT,
-                    ],
-                },
+                OR: [
+                    {
+                        movementType: {
+                            equals: MOVEMENT_TYPES.IN,
+                            mode: "insensitive",
+                        },
+                    },
+                    {
+                        movementType: {
+                            equals: MOVEMENT_TYPES.OUT,
+                            mode: "insensitive",
+                        },
+                    },
+                ],
                 yarnPoItemsId: {
                     not: null,
                 },
@@ -622,6 +682,9 @@ const getRawYarnInventory = async (
 
     const balances = new Map<string, Balance>();
 
+    const isReceived = (type: unknown) =>
+        norm(type) === norm(MOVEMENT_TYPES.IN);
+
     for (const g of grouped) {
         if (g.yarnPoItemsId === null) continue;
 
@@ -643,10 +706,9 @@ const getRawYarnInventory = async (
 
         const qty = Number(g._sum.movementQty ?? 0);
 
-        const signed =
-            g.movementType === MOVEMENT_TYPES.IN
-                ? qty
-                : -qty;
+        const signed = isReceived(g.movementType)
+            ? qty
+            : -qty;
 
         const current = balances.get(key);
 
@@ -1080,7 +1142,10 @@ const getYdFinishBatches = async (
                 ...COMP_LINE_SELECT,
                 deliveries: {
                     where: {
-                        deliveryType: YD_FINISH_TYPE,
+                        deliveryType: {
+                            equals: YD_FINISH_TYPE,
+                            mode: "insensitive",
+                        },
                     },
                     select: {
                         deliveryQty: true,
@@ -1238,6 +1303,12 @@ const getYdFinishBatches = async (
 
 // -----------------------------------------------------------------------------
 // 5. JOB LOTS
+//
+// workOrderQuantity is counted ONCE per style row: only the order type that owns
+// the quantity (the earliest knitting / yarn dyeing order, otherwise the
+// earliest order) contributes. Later orders of another type reuse the same lot
+// quantity and must not be added on top of it.
+// Lots, PI, composition and sources are still collected from every order.
 // -----------------------------------------------------------------------------
 
 const getJobLots = async (
@@ -1252,23 +1323,12 @@ const getJobLots = async (
             },
         },
         select: {
-            styleRequirementRowId: true,
-            lotNo: true,
-            yarnCount: true,
-            yarnComposition: true,
-            piId: true,
-            workOrderQty: true,
+            ...COMP_LINE_SELECT,
             workOrder: {
                 select: {
+                    id: true,
                     orderType: true,
-                },
-            },
-            yarnColors: {
-                select: {
-                    lotNo: true,
-                    yarnCount: true,
-                    piId: true,
-                    qty: true,
+                    createdAt: true,
                 },
             },
         },
@@ -1337,34 +1397,42 @@ const getJobLots = async (
         lots.set(key, entry);
     };
 
+    const byGroup = new Map<string, typeof compositions>();
+
     for (const c of compositions) {
-        const source = c.workOrder?.orderType ?? "";
+        const rowId = rowIdOf(c);
 
-        const rowId =
-            c.styleRequirementRowId === null
-                ? null
-                : Number(c.styleRequirementRowId);
+        const key =
+            rowId === null
+                ? `wo:${c.workOrder.id}`
+                : `row:${rowId}`;
 
-        add(
-            c.lotNo,
-            c.yarnCount,
-            c.piId,
-            c.yarnComposition,
-            source,
-            rowId,
-            Number(c.workOrderQty ?? 0)
+        const list = byGroup.get(key) ?? [];
+        list.push(c);
+        byGroup.set(key, list);
+    }
+
+    for (const groupComps of byGroup.values()) {
+        const ownerType = findOwnerOrderType(
+            groupComps as unknown as JobComp[]
         );
 
-        for (const color of c.yarnColors) {
-            add(
-                color.lotNo,
-                color.yarnCount,
-                color.piId,
-                c.yarnComposition,
-                source,
-                rowId,
-                Number(color.qty ?? 0)
-            );
+        for (const c of groupComps) {
+            const source = c.workOrder?.orderType ?? "";
+            const rowId = rowIdOf(c);
+            const countsQty = c.workOrder.orderType === ownerType;
+
+            for (const line of toLines(c)) {
+                add(
+                    line.lotNo,
+                    line.yarnCount,
+                    line.piNo,
+                    line.yarnComposition,
+                    source,
+                    rowId,
+                    countsQty ? line.qty : 0
+                );
+            }
         }
     }
 
@@ -1448,6 +1516,78 @@ type JobContext = {
 const NO_JOB_CONTEXT: JobContext = {
     baseOrderType: null,
     baseRows: [],
+};
+
+type QtyBucket = {
+    piNo: string;
+    lotNo: string;
+    yarnCount: string;
+    yarnComposition: string;
+    qty: number;
+};
+
+// Splits "used" quantities over the base buckets of one row without ever using
+// more than a bucket holds:
+//  1. exact PI + lot + count match first;
+//  2. whatever is left (e.g. the used line has no PI) goes to buckets with the
+//     same lot + count, so available quantity is never overstated.
+const allocateUsage = (
+    buckets: Map<string, QtyBucket>,
+    used: Map<string, number>
+): Map<string, number> => {
+    const allocated = new Map<string, number>();
+    const leftovers: { key: string; qty: number }[] = [];
+
+    const remaining = (key: string) =>
+        (buckets.get(key)?.qty ?? 0) - (allocated.get(key) ?? 0);
+
+    for (const [key, qty] of used) {
+        if (qty <= 0) continue;
+
+        if (buckets.has(key)) {
+            const take = Math.min(qty, Math.max(remaining(key), 0));
+
+            allocated.set(key, (allocated.get(key) ?? 0) + take);
+
+            if (qty - take > EPSILON) {
+                leftovers.push({ key, qty: qty - take });
+            }
+        } else {
+            leftovers.push({ key, qty });
+        }
+    }
+
+    const sortedKeys = Array.from(buckets.keys()).sort();
+
+    for (const item of leftovers) {
+        let left = item.qty;
+
+        let lotCount: string;
+
+        try {
+            const parsed = JSON.parse(item.key) as string[];
+            lotCount = JSON.stringify([parsed[1], parsed[2]]);
+        } catch {
+            continue;
+        }
+
+        for (const key of sortedKeys) {
+            if (left <= EPSILON) break;
+
+            const bucket = buckets.get(key)!;
+
+            if (lotCountKey(bucket) !== lotCount) continue;
+
+            const take = Math.min(left, Math.max(remaining(key), 0));
+
+            if (take <= 0) continue;
+
+            allocated.set(key, (allocated.get(key) ?? 0) + take);
+            left -= take;
+        }
+    }
+
+    return allocated;
 };
 
 const getJobContext = async (
@@ -1546,17 +1686,9 @@ const getJobContext = async (
         };
     }
 
-    type Bucket = {
-        piNo: string;
-        lotNo: string;
-        yarnCount: string;
-        yarnComposition: string;
-        qty: number;
-    };
-
     const baseByRow = new Map<
         number,
-        Map<string, Bucket>
+        Map<string, QtyBucket>
     >();
 
     const usedByRow = new Map<
@@ -1598,7 +1730,7 @@ const getJobContext = async (
             if (type === baseType) {
                 const rowMap =
                     baseByRow.get(rowId) ??
-                    new Map<string, Bucket>();
+                    new Map<string, QtyBucket>();
 
                 const bucket = rowMap.get(key) ?? {
                     piNo: line.piNo,
@@ -1647,18 +1779,21 @@ const getJobContext = async (
     )
         .sort(([a], [b]) => a - b)
         .map(([rowId, baseOrderType]) => {
-            const used =
+            const buckets =
+                baseByRow.get(rowId) ??
+                new Map<string, QtyBucket>();
+
+            const allocated = allocateUsage(
+                buckets,
                 usedByRow.get(rowId) ??
-                new Map<string, number>();
+                    new Map<string, number>()
+            );
 
             const inventory: RawYarnRow[] = Array.from(
-                (
-                    baseByRow.get(rowId) ??
-                    new Map<string, Bucket>()
-                ).entries()
+                buckets.entries()
             )
                 .map(([key, bucket]) => {
-                    const usedQty = used.get(key) ?? 0;
+                    const usedQty = allocated.get(key) ?? 0;
 
                     return {
                         piNo: bucket.piNo,

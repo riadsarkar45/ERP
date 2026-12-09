@@ -152,12 +152,12 @@ export const updateJobs = async (req: Request, res: Response) => {
                 ? requestedYarnCount.trim().toUpperCase()
                 : "";
 
-            if (!normalizedLot || !normalizedPi) {
-                return res.status(400).json({
-                    type: "error",
-                    message: "Select PI and lot for yarn inventory deliveries",
-                });
-            }
+            // if (!normalizedLot || !normalizedPi) {
+            //     return res.status(400).json({
+            //         type: "error",
+            //         message: "Select PI and lot for yarn inventory deliveries",
+            //     });
+            // }
 
             const bookingMatches = checkYarnIfExist.yarnColors.filter((color) =>
                 (color.lotNo ?? "").trim().toUpperCase() === normalizedLot &&
