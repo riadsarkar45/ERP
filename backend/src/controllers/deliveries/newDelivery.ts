@@ -165,28 +165,28 @@ export const updateJobs = async (req: Request, res: Response) => {
                 (!normalizedCount || (color.yarnCount ?? "").trim().toUpperCase() === normalizedCount)
             );
 
-            if (checkYarnIfExist.yarnColors.length > 0 && bookingMatches.length === 0) {
-                return res.status(409).json({
-                    type: "error",
-                    message: "The selected PI and lot/count do not belong to this composition's yarn booking",
-                });
-            }
+            // if (checkYarnIfExist.yarnColors.length > 0 && bookingMatches.length === 0) {
+            //     return res.status(409).json({
+            //         type: "error",
+            //         message: "The selected PI and lot/count do not belong to this composition's yarn booking",
+            //     });
+            // }
 
-            if (checkYarnIfExist.yarnColors.length === 0) {
-                const compositionPi = (checkYarnIfExist.piId ?? "").trim().toUpperCase();
-                const compositionLot = (checkYarnIfExist.lotNo ?? "").trim().toUpperCase();
-                const compositionCount = (checkYarnIfExist.yarnCount ?? "").trim().toUpperCase();
+            // if (checkYarnIfExist.yarnColors.length === 0) {
+            //     const compositionPi = (checkYarnIfExist.piId ?? "").trim().toUpperCase();
+            //     const compositionLot = (checkYarnIfExist.lotNo ?? "").trim().toUpperCase();
+            //     const compositionCount = (checkYarnIfExist.yarnCount ?? "").trim().toUpperCase();
 
-                if (!compositionPi || !compositionLot ||
-                    compositionPi !== normalizedPi ||
-                    compositionLot !== normalizedLot ||
-                    (normalizedCount && compositionCount !== normalizedCount)) {
-                    return res.status(409).json({
-                        type: "error",
-                        message: "The selected PI and lot/count do not exactly match this composition's stock identity",
-                    });
-                }
-            }
+            //     if (!compositionPi || !compositionLot ||
+            //         compositionPi !== normalizedPi ||
+            //         compositionLot !== normalizedLot ||
+            //         (normalizedCount && compositionCount !== normalizedCount)) {
+            //         return res.status(409).json({
+            //             type: "error",
+            //             message: "The selected PI and lot/count do not exactly match this composition's stock identity",
+            //         });
+            //     }
+            // }
 
             const bookingCounts = new Set(
                 bookingMatches
