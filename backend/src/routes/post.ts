@@ -20,7 +20,7 @@ import { addProcessTypes } from "../controllers/contractualJob/addProcessTypes";
 import { newAssetItem } from "../controllers/fix-assets/new-asset.item";
 import { yarnDyeDeliveries } from "../controllers/deliveries/yarn.dye.deliveries";
 import { createGreyReceivedBatch } from "../controllers/deliveries/greyReceivedBatch";
-import { savePettyCashReport } from "../controllers/petty.cash/SavePettyCash";
+import { savePettyCashReport } from "../controllers/pettyCash/savePettyCash";
 
 const router = express.Router();
 
