@@ -116,12 +116,11 @@ type AssignmentResult = {
 // HELPER: Get Stock Start Date
 // --------------------------------------------------
 
-// Raw yarn stock is recalculated from today's transactions onward.
-// Keep the baseline independent of opening movements so clearing movement
-// history does not accidentally pull every historical delivery into stock.
+// Fixed baseline: 11 December 2026, 3:30 PM Bangladesh time (UTC+6).
+// 3:30 PM Asia/Dhaka is 09:30 UTC. All stock movement and delivery
+// queries use this exact timestamp as their inclusive lower boundary.
 const getStockStartDate = async (): Promise<Date> => {
-  const now = new Date();
-  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  return new Date("2026-12-11T09:30:00.000Z");
 };
 
 // --------------------------------------------------
