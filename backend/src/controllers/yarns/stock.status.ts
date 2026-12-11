@@ -116,21 +116,12 @@ type AssignmentResult = {
 // HELPER: Get Stock Start Date
 // --------------------------------------------------
 
-const getStockStartDate = async (): Promise<Date | null> => {
-  const opening = await prisma.spinningYarnMovement.aggregate({
-    where: {
-      movementType: MOVEMENT_TYPES.IN,
-      challanNo: OPENING_CHALLAN_NO,
-    },
-    _min: {
-      movementDate: true,
-    },
-  });
-
-  const first = opening._min.movementDate;
-  if (!first) return null;
-
-  return new Date(Date.UTC(first.getUTCFullYear(), first.getUTCMonth(), first.getUTCDate()));
+// Raw yarn stock is recalculated from today's transactions onward.
+// Keep the baseline independent of opening movements so clearing movement
+// history does not accidentally pull every historical delivery into stock.
+const getStockStartDate = async (): Promise<Date> => {
+  const now = new Date();
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
 };
 
 // --------------------------------------------------
@@ -268,6 +259,7 @@ export const stockStatus = async (req: Request, res: Response) => {
       // Grouped without a type filter and matched in JS so type casing can never hide rows
       prisma.spinningYarnMovement.groupBy({
         by: ["movementType"],
+        where: { movementDate: { gte: stockStartDate } },
         _sum: { movementQty: true },
         _count: { _all: true },
       }),
@@ -375,6 +367,7 @@ export const yarnStockTable = async (req: Request, res: Response) => {
     // Fetch all necessary data in parallel
     const [movements, assignment, deliveries] = await Promise.all([
       prisma.spinningYarnMovement.findMany({
+        where: { movementDate: { gte: stockStartDate } },
         select: {
           movementType: true,
           movementDate: true,
