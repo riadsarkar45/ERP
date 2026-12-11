@@ -116,21 +116,11 @@ type AssignmentResult = {
 // HELPER: Get Stock Start Date
 // --------------------------------------------------
 
-const getStockStartDate = async (): Promise<Date | null> => {
-  const opening = await prisma.spinningYarnMovement.aggregate({
-    where: {
-      movementType: MOVEMENT_TYPES.IN,
-      challanNo: OPENING_CHALLAN_NO,
-    },
-    _min: {
-      movementDate: true,
-    },
-  });
-
-  const first = opening._min.movementDate;
-  if (!first) return null;
-
-  return new Date(Date.UTC(first.getUTCFullYear(), first.getUTCMonth(), first.getUTCDate()));
+// Fixed baseline: 11 December 2026, 3:30 PM Bangladesh time (UTC+6).
+// 3:30 PM Asia/Dhaka is 09:30 UTC. All stock movement and delivery
+// queries use this exact timestamp as their inclusive lower boundary.
+const getStockStartDate = async (): Promise<Date> => {
+  return new Date("2026-12-11T09:30:00.000Z");
 };
 
 // --------------------------------------------------
@@ -257,7 +247,13 @@ const computeAssignments = async (): Promise<AssignmentResult> => {
 export const stockStatus = async (req: Request, res: Response) => {
   try {
     const stockStartDate = await getStockStartDate();
-    const sinceStart = stockStartDate ? { deliveryDate: { gte: stockStartDate } } : {};
+    // Only deliveries whose deliveryDate has arrived can affect physical stock.
+    // Future-dated deliveries are scheduled movements, not stock deductions.
+    const stockAsOfDate = new Date();
+    const deliveryDateRange = {
+      ...(stockStartDate ? { gte: stockStartDate } : {}),
+      lte: stockAsOfDate,
+    };
 
     const [assignment, assignedCompDeliveries, spinningGroups, deliveryGroups] = await Promise.all([
       computeAssignments(),
@@ -268,12 +264,13 @@ export const stockStatus = async (req: Request, res: Response) => {
       // Grouped without a type filter and matched in JS so type casing can never hide rows
       prisma.spinningYarnMovement.groupBy({
         by: ["movementType"],
+        where: { movementDate: { gte: stockStartDate } },
         _sum: { movementQty: true },
         _count: { _all: true },
       }),
       prisma.deliveries.groupBy({
         by: ["deliveryType"],
-        where: sinceStart,
+        where: { deliveryDate: deliveryDateRange },
         _sum: { deliveryQty: true },
       }),
     ]);
@@ -371,10 +368,17 @@ export const stockStatus = async (req: Request, res: Response) => {
 export const yarnStockTable = async (req: Request, res: Response) => {
   try {
     const stockStartDate = await getStockStartDate();
+    // Match the summary endpoint: future-dated deliveries are not deducted yet.
+    const stockAsOfDate = new Date();
+    const deliveryDateRange = {
+      ...(stockStartDate ? { gte: stockStartDate } : {}),
+      lte: stockAsOfDate,
+    };
 
     // Fetch all necessary data in parallel
     const [movements, assignment, deliveries] = await Promise.all([
       prisma.spinningYarnMovement.findMany({
+        where: { movementDate: { gte: stockStartDate } },
         select: {
           movementType: true,
           movementDate: true,
@@ -394,7 +398,7 @@ export const yarnStockTable = async (req: Request, res: Response) => {
       computeAssignments(),
       prisma.deliveries.findMany({
         where: {
-          ...(stockStartDate ? { deliveryDate: { gte: stockStartDate } } : {}),
+          deliveryDate: deliveryDateRange,
           OR: [
             { deliveryType: { equals: DELIVERY_TYPES.YARN_DELIVERY, mode: "insensitive" } },
             { deliveryType: { equals: DELIVERY_TYPES.YARN_RETURN, mode: "insensitive" } },
