@@ -247,7 +247,13 @@ const computeAssignments = async (): Promise<AssignmentResult> => {
 export const stockStatus = async (req: Request, res: Response) => {
   try {
     const stockStartDate = await getStockStartDate();
-    const sinceStart = stockStartDate ? { deliveryDate: { gte: stockStartDate } } : {};
+    // Only deliveries whose deliveryDate has arrived can affect physical stock.
+    // Future-dated deliveries are scheduled movements, not stock deductions.
+    const stockAsOfDate = new Date();
+    const deliveryDateRange = {
+      ...(stockStartDate ? { gte: stockStartDate } : {}),
+      lte: stockAsOfDate,
+    };
 
     const [assignment, assignedCompDeliveries, spinningGroups, deliveryGroups] = await Promise.all([
       computeAssignments(),
@@ -264,7 +270,7 @@ export const stockStatus = async (req: Request, res: Response) => {
       }),
       prisma.deliveries.groupBy({
         by: ["deliveryType"],
-        where: sinceStart,
+        where: { deliveryDate: deliveryDateRange },
         _sum: { deliveryQty: true },
       }),
     ]);
@@ -362,6 +368,12 @@ export const stockStatus = async (req: Request, res: Response) => {
 export const yarnStockTable = async (req: Request, res: Response) => {
   try {
     const stockStartDate = await getStockStartDate();
+    // Match the summary endpoint: future-dated deliveries are not deducted yet.
+    const stockAsOfDate = new Date();
+    const deliveryDateRange = {
+      ...(stockStartDate ? { gte: stockStartDate } : {}),
+      lte: stockAsOfDate,
+    };
 
     // Fetch all necessary data in parallel
     const [movements, assignment, deliveries] = await Promise.all([
@@ -386,7 +398,7 @@ export const yarnStockTable = async (req: Request, res: Response) => {
       computeAssignments(),
       prisma.deliveries.findMany({
         where: {
-          ...(stockStartDate ? { deliveryDate: { gte: stockStartDate } } : {}),
+          deliveryDate: deliveryDateRange,
           OR: [
             { deliveryType: { equals: DELIVERY_TYPES.YARN_DELIVERY, mode: "insensitive" } },
             { deliveryType: { equals: DELIVERY_TYPES.YARN_RETURN, mode: "insensitive" } },
