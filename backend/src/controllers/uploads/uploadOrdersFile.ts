@@ -92,6 +92,7 @@ interface AOPDeliveryColumnIndices {
 
 interface YarnStockColumnIndices {
     supplierName: number; count: number; composition: number; lotNo: number; physicalBalanceQty: number;
+    piNo: number; lcNo: number;
 }
 
 interface YdStockColumnIndices {
@@ -169,10 +170,19 @@ const findPartialCol = (headers: unknown[], keyword: string): number => {
     return headers.findIndex((h: unknown) => normalize(asString(h)).includes(normalizedKeyword));
 };
 
-// ✅ NEW: exact header match (needed for short headers like "From" / "To")
+// exact header match (needed for short headers like "From" / "To" / "PI")
 const findExactCol = (headers: unknown[], ...labels: string[]): number => {
     const wanted = labels.map(normalize);
     return headers.findIndex((h: unknown) => wanted.includes(normalize(asString(h))));
+};
+
+// NEW: try several keywords in order, return the first column that matches
+const findFirstPartialCol = (headers: unknown[], ...keywords: string[]): number => {
+    for (const keyword of keywords) {
+        const idx = findPartialCol(headers, keyword);
+        if (idx !== -1) return idx;
+    }
+    return -1;
 };
 
 const buildMergedHeaders = (rawData: unknown[][], headerRowIndex: number): unknown[] => {
@@ -365,14 +375,57 @@ async function processDWOSheet(worksheetReader: WorksheetReader): Promise<{ pars
     return { parsedRows, headerFound: true };
 }
 
-const buildYarnStockColIndex = (headers: unknown[]): YarnStockColumnIndices => ({ supplierName: findPartialCol(headers, "suppliers"), count: findPartialCol(headers, "count"), composition: findPartialCol(headers, "composition"), lotNo: findPartialCol(headers, "lot"), physicalBalanceQty: findPartialCol(headers, "physical balance qty") });
-const parseYarnStockRow = (row: unknown[], colIndex: YarnStockColumnIndices): YarnStockParsedRow => ({ supplierName: asString(getCellValue(row, colIndex.supplierName)), count: asString(getCellValue(row, colIndex.count)), composition: asString(getCellValue(row, colIndex.composition)), lotNo: asString(getCellValue(row, colIndex.lotNo)), physicalBalanceQty: asString(getCellValue(row, colIndex.physicalBalanceQty)) });
+// ══════════════════════════════════════════════════════════════════
+// YARN STOCK  (matches the real sheet headers)
+// ══════════════════════════════════════════════════════════════════
+//   LC NUMBER | PI NUMBER | BRAND | COUNT | COMPOSITION | LOT | PHYSICAL YARN QTY
+//
+//   BRAND              -> supplierName
+//   PHYSICAL YARN QTY  -> physicalBalanceQty
+//   PI NUMBER          -> piNo
+//   LC NUMBER          -> lcNo
+//
+// Older header names ("SUPPLIERS", "PHYSICAL BALANCE QTY", "PI NO", "LC NO")
+// are still accepted.
+const buildYarnStockColIndex = (headers: unknown[]): YarnStockColumnIndices => {
+    // PI / LC: exact labels first, then partial match.
+    let piNo = findExactCol(headers, "pi number", "pi no", "pi no.", "pi#", "pi");
+    if (piNo === -1) piNo = findFirstPartialCol(headers, "pi number", "pi no");
+
+    let lcNo = findExactCol(headers, "lc number", "lc no", "lc no.", "lc#", "lc");
+    if (lcNo === -1) lcNo = findFirstPartialCol(headers, "lc number", "lc no");
+
+    return {
+        supplierName: findFirstPartialCol(headers, "brand", "supplier"),
+        count: findPartialCol(headers, "count"),
+        composition: findPartialCol(headers, "composition"),
+        lotNo: findPartialCol(headers, "lot"),
+        physicalBalanceQty: findFirstPartialCol(headers, "physical yarn qty", "physical balance qty", "physical qty"),
+        piNo,
+        lcNo,
+    };
+};
+type YarnStockParsedRowWithReferences = YarnStockParsedRow & { piNo: string; lcNo: string };
+const parseYarnStockRow = (row: unknown[], colIndex: YarnStockColumnIndices): YarnStockParsedRowWithReferences => ({
+    supplierName: asString(getCellValue(row, colIndex.supplierName)),
+    count: asString(getCellValue(row, colIndex.count)),
+    composition: asString(getCellValue(row, colIndex.composition)),
+    lotNo: asString(getCellValue(row, colIndex.lotNo)),
+    physicalBalanceQty: asString(getCellValue(row, colIndex.physicalBalanceQty)),
+    piNo: asString(getCellValue(row, colIndex.piNo)),
+    lcNo: asString(getCellValue(row, colIndex.lcNo)),
+});
 const isValidYarnStockRow = (row: YarnStockParsedRow): boolean => !!(row.supplierName && row.count);
 async function processYarnStockSheet(worksheetReader: WorksheetReader): Promise<{ parsedRows: YarnStockParsedRow[]; headerFound: boolean }> {
-    const { allRows, headerRowIndex } = await readAllRowsAndFindHeader(worksheetReader, ["suppliers", "count", "composition", "lot", "physical balance qty"], 3, 15);
+    const YARN_STOCK_KEYWORDS = ["brand", "supplier", "count", "composition", "lot", "physical yarn qty", "physical balance qty", "pi number", "pi no", "lc number", "lc no"];
+    const { allRows, headerRowIndex } = await readAllRowsAndFindHeader(worksheetReader, YARN_STOCK_KEYWORDS, 3, 15);
     if (headerRowIndex === -1) return { parsedRows: [] as YarnStockParsedRow[], headerFound: false };
     const headers = buildMergedHeaders(allRows, headerRowIndex);
     const colIndex = buildYarnStockColIndex(headers);
+    console.log(
+        `📋 YARN STOCK columns -> supplier: ${colIndex.supplierName}, count: ${colIndex.count}, composition: ${colIndex.composition}, ` +
+        `lot: ${colIndex.lotNo}, qty: ${colIndex.physicalBalanceQty}, PI: ${colIndex.piNo}, LC: ${colIndex.lcNo} (-1 = not found)`
+    );
     const parsedRows: YarnStockParsedRow[] = [];
     for (let i = headerRowIndex + 1; i < allRows.length; i++) {
         const parsed = parseYarnStockRow(allRows[i] ?? [], colIndex);
@@ -670,7 +723,7 @@ export const fileUpload = async (req: MulterRequest, res: Response): Promise<voi
                         fixAssetSummaryPriority = candidatePriority;
 
                         console.log(
-                            `📊 FIX ASSET SUMMARY selected: "${fixAssetSummarySheetName}" ` +
+                            ` FIX ASSET SUMMARY selected: "${fixAssetSummarySheetName}" ` +
                             `(${result.parsedRows.length} rows)`
                         );
                     }
@@ -735,44 +788,44 @@ export const fileUpload = async (req: MulterRequest, res: Response): Promise<voi
             try {
                 if (styleReqHeaderFound && parsedRows.length > 0) {
                     await uploadDataFromFile(parsedRows, jobId);
-                    console.log(`✅ [${jobId}] Style Requirement done.`);
+                    console.log(`[${jobId}] Style Requirement done.`);
                     parsedRows = [];
                 }
                 if (kwoHeaderFound && parsedRowsKWO.length > 0) {
                     await uploadKWODataFromFile(parsedRowsKWO, jobId);
-                    console.log(`✅ [${jobId}] K.W.O done.`);
+                    console.log(`[${jobId}] K.W.O done.`);
                     parsedRowsKWO = [];
                 }
                 if (awoHeaderFound && parsedRowsAWO.length > 0) {
                     await uploadAOWDataFromFile(parsedRowsAWO, jobId);
-                    console.log(`✅ [${jobId}] A.W.O done.`);
+                    console.log(`[${jobId}] A.W.O done.`);
                     parsedRowsAWO = [];
                 }
                 if (dwoHeaderFound && parsedRowsDWO.length > 0) {
                     await uploadDYEINGDataFromFile(parsedRowsDWO, jobId);
-                    console.log(`✅ [${jobId}] D.W.O done.`);
+                    console.log(` [${jobId}] D.W.O done.`);
                     parsedRowsDWO = [];
                 }
                 if (aopDelHeaderFound && parsedRowsAOPDel.length > 0) {
                     await uploadAopDeliveryDataFromFile(parsedRowsAOPDel, jobId);
-                    console.log(`✅ [${jobId}] AOP DEL. & RCVD done.`);
+                    console.log(`[${jobId}] AOP DEL. & RCVD done.`);
                     parsedRowsAOPDel = [];
                 }
                 if (yarnGreyRcvdHeaderFound && parsedRowsYarnGreyRcvd.length > 0) {
                     await uploadYarnGreyRcvdDataFromFile(parsedRowsYarnGreyRcvd, jobId);
-                    console.log(`✅ [${jobId}] YARN & GREY RCVD done.`);
+                    console.log(`[${jobId}] YARN & GREY RCVD done.`);
                     parsedRowsYarnGreyRcvd = [];
                 }
                 if (dyeingGreyDeliveryHeaderFound && parsedRowsDyeingGreyDelivery.length > 0) {
                     await uploadDyeingGreyDeliveryDataFromFile(parsedRowsDyeingGreyDelivery, jobId);
-                    console.log(`✅ [${jobId}] DYEING GREY DEL. & RCVD done.`);
+                    console.log(`[${jobId}] DYEING GREY DEL. & RCVD done.`);
                     parsedRowsDyeingGreyDelivery = [];
                 }
 
                 if ((yarnStockHeaderFound && parsedRowsYarnStock.length > 0) || (ydStockHeaderFound && parsedRowsYdStock.length > 0)) {
                     const createdBy = Number((req as any).user?.userId) || 0; // Default to 0 if not available
                     await uploadYarnAndYdStockData(parsedRowsYarnStock, parsedRowsYdStock, jobId, createdBy);
-                    console.log(`✅ [${jobId}] YARN & YD STOCK done.`);
+                    console.log(`[${jobId}] YARN & YD STOCK done.`);
                     parsedRowsYarnStock = [];
                     parsedRowsYdStock = [];
                 }
@@ -794,7 +847,7 @@ export const fileUpload = async (req: MulterRequest, res: Response): Promise<voi
                     );
 
                     console.log(
-                        `✅ [${jobId}] FIX ASSET SUMMARY done.`
+                        `[${jobId}] FIX ASSET SUMMARY done.`
                     );
 
                     parsedRowsFixAssetSummary = [];

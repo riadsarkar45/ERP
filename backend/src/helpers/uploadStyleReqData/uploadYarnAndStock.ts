@@ -6,11 +6,13 @@ import { getIO } from "../../middleware/socket.io/socket";
 // Interfaces matching your Excel columns
 // ==========================================
 export interface YarnStockParsedRow {
-    supplierName: string;
-    count: string;
-    composition: string;
-    lotNo: string;
-    physicalBalanceQty: string;
+    supplierName: string;       // sheet column: BRAND
+    count: string;              // COUNT
+    composition: string;        // COMPOSITION
+    lotNo: string;              // LOT
+    physicalBalanceQty: string; // PHYSICAL YARN QTY
+    piNo: string;               // PI NUMBER
+    lcNo: string;               // LC NUMBER
 }
 
 export interface YdStockParsedRow {
@@ -35,18 +37,25 @@ interface UploadSummary {
 // ==========================================================================
 // YARN STOCK sheet  ->  yarnPoModel / yarnPoItems / spinningYarnMovement
 // ==========================================================================
-// The sheet is an OPENING STOCK list with no PI / challan numbers, so:
-//   one PI   (yarnPoModel)           per supplier             -> keeps supplier name
-//   one item (yarnPoItems)           per supplier+count+comp  -> poQty = sum of its lots
-//   one movement (spinningYarnMovement) per sheet row         -> "Received From Spinning"
-// Re-uploading does NOT double the stock: a supplier whose PI
-// (poNo = "OPENING-<SUPPLIER>") already exists is skipped.
+// Sheet columns: LC NUMBER | PI NUMBER | BRAND | COUNT | COMPOSITION | LOT | PHYSICAL YARN QTY
+//
+//   one PI   (yarnPoModel)              per PI NUMBER + LC NUMBER + supplier
+//                                       -> piNo, lcNo, supplierName
+//   one item (yarnPoItems)              per PI + count + composition -> poQty = sum of its lots
+//   one movement (spinningYarnMovement) per sheet row -> "Received From Spinning"
+//
+// PI NUMBER and LC NUMBER are stored exactly as written in the sheet
+// (for example PI "Opening", LC "CASH" / "EXCHANGE" / "N/A" / a number).
+// Only when a cell is empty: PI falls back to "Opening", LC falls back to "N/A".
+//
+// Re-uploading does NOT double the stock: a PI whose
+// (piNo + lcNo + supplierName) already exists is skipped.
 
 // ── Settings you may want to change ──────────────────────────────────────
 const OPENING_MOVEMENT_TYPE = "Received From Spinning";
 const OPENING_CHALLAN_NO = 0; // marks "opening balance" rows (challanNo is a required Int)
-const OPENING_PO_PREFIX = "OPENING-";
-const OPENING_LC_NO = "N/A";
+const OPENING_PI_NO = "Opening"; // used only when the sheet's PI NUMBER cell is empty
+const OPENING_LC_NO = "N/A"; // used only when the sheet's LC NUMBER cell is empty
 const OPENING_REMARKS = "Opening stock imported from YARN STOCK sheet";
 const OPENING_PI_IS_AUTHORIZED = true; // set false if opening PIs must go through your approval flow
 const MOVEMENT_CHUNK_SIZE = 1000;
@@ -59,7 +68,8 @@ interface PlannedMovement {
 }
 
 interface PlannedPo {
-    poNo: string;
+    piNo: string;
+    lcNo: string;
     supplierName: string;
     items: Map<string, { yarnCount: string; composition: string; poQty: number }>;
     movements: PlannedMovement[];
@@ -69,7 +79,7 @@ interface SpinningStockResult {
     posCreated: number;
     itemsCreated: number;
     movementsInserted: number;
-    skippedPos: { poNo: string; supplierName: string; rows: number }[];
+    skippedPos: { piNo: string; lcNo: string; supplierName: string; rows: number }[];
 }
 
 const clean = (v: unknown): string => String(v ?? "").replace(/\s+/g, " ").trim();
@@ -81,13 +91,12 @@ const parseQty = (v: unknown): number => {
     return Number(String(v ?? "").replace(/,/g, "").trim());
 };
 
-const slugify = (name: string): string =>
-    name.toUpperCase().replace(/[^A-Z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "UNKNOWN";
+const poKey = (piNo: string, lcNo: string, supplierName: string): string =>
+    `${piNo}||${lcNo}||${supplierName}`;
 
-/** Groups sheet rows into supplier PIs -> items -> movements. */
+/** Groups sheet rows into (PI no + LC no + supplier) -> items -> movements. */
 const buildOpeningStockPlan = (rows: YarnStockParsedRow[]): PlannedPo[] => {
-    const bySupplier = new Map<string, PlannedPo>();
-    const usedPoNos = new Set<string>();
+    const byPi = new Map<string, PlannedPo>();
 
     for (const row of rows) {
         const supplierName = clean(row.supplierName);
@@ -98,15 +107,14 @@ const buildOpeningStockPlan = (rows: YarnStockParsedRow[]): PlannedPo[] => {
 
         if (!supplierName || !yarnCount || !Number.isFinite(qty) || qty <= 0) continue;
 
-        let po = bySupplier.get(supplierName);
+        const piNo = clean(row.piNo) || OPENING_PI_NO;
+        const lcNo = clean(row.lcNo) || OPENING_LC_NO;
+        const key = poKey(piNo, lcNo, supplierName);
+
+        let po = byPi.get(key);
         if (!po) {
-            const base = `${OPENING_PO_PREFIX}${slugify(supplierName)}`;
-            let poNo = base;
-            let n = 2;
-            while (usedPoNos.has(poNo)) poNo = `${base}-${n++}`;
-            usedPoNos.add(poNo);
-            po = { poNo, supplierName, items: new Map(), movements: [] };
-            bySupplier.set(supplierName, po);
+            po = { piNo, lcNo, supplierName, items: new Map(), movements: [] };
+            byPi.set(key, po);
         }
 
         const itemKey = `${yarnCount}||${composition}`;
@@ -117,7 +125,7 @@ const buildOpeningStockPlan = (rows: YarnStockParsedRow[]): PlannedPo[] => {
         po.movements.push({ itemKey, lotNo, yarnCount, qty });
     }
 
-    return [...bySupplier.values()];
+    return [...byPi.values()];
 };
 
 const uploadSpinningOpeningStock = async (
@@ -130,30 +138,39 @@ const uploadSpinningOpeningStock = async (
 
     await prisma.$transaction(
         async (tx: Prisma.TransactionClient) => {
-            // 1. Skip suppliers whose opening PI already exists (keeps re-uploads safe)
+            // 1. Skip PIs (piNo + lcNo + supplier) that already exist (keeps re-uploads safe)
             const existing = await tx.yarnPoModel.findMany({
-                where: { poNo: { in: plan.map((p) => p.poNo) } },
-                select: { poNo: true },
+                where: {
+                    piNo: { in: [...new Set(plan.map((p) => p.piNo))] },
+                    supplierName: { in: [...new Set(plan.map((p) => p.supplierName))] },
+                    lcNo: { in: [...new Set(plan.map((p) => p.lcNo))] },
+                },
+                select: { piNo: true, lcNo: true, supplierName: true },
             });
-            const existingPoNos = new Set(existing.map((e) => e.poNo));
+            const existingKeys = new Set(existing.map((e) => poKey(e.piNo, e.lcNo, e.supplierName)));
 
             const toCreate: PlannedPo[] = [];
             for (const po of plan) {
-                if (existingPoNos.has(po.poNo)) {
-                    result.skippedPos.push({ poNo: po.poNo, supplierName: po.supplierName, rows: po.movements.length });
+                if (existingKeys.has(poKey(po.piNo, po.lcNo, po.supplierName))) {
+                    result.skippedPos.push({
+                        piNo: po.piNo,
+                        lcNo: po.lcNo,
+                        supplierName: po.supplierName,
+                        rows: po.movements.length,
+                    });
                 } else {
                     toCreate.push(po);
                 }
             }
             if (toCreate.length === 0) return;
 
-            // 2. PIs (one per supplier)
+            // 2. PIs (one per PI no + LC no + supplier) -> piNo, lcNo, poNo, supplierName
             await tx.yarnPoModel.createMany({
                 data: toCreate.map((po) => ({
-                    piNo: po.poNo,
+                    piNo: po.piNo,
                     piDate: openingDate,
-                    lcNo: OPENING_LC_NO,
-                    poNo: po.poNo,
+                    lcNo: po.lcNo,
+                    poNo: po.piNo,
                     supplierName: po.supplierName,
                     remarks: OPENING_REMARKS,
                     isAuthorized: OPENING_PI_IS_AUTHORIZED,
@@ -162,16 +179,24 @@ const uploadSpinningOpeningStock = async (
             result.posCreated = toCreate.length;
 
             const createdPos = await tx.yarnPoModel.findMany({
-                where: { poNo: { in: toCreate.map((p) => p.poNo) } },
-                select: { id: true, poNo: true },
+                where: {
+                    piNo: { in: [...new Set(toCreate.map((p) => p.piNo))] },
+                    supplierName: { in: [...new Set(toCreate.map((p) => p.supplierName))] },
+                    lcNo: { in: [...new Set(toCreate.map((p) => p.lcNo))] },
+                },
+                select: { id: true, piNo: true, lcNo: true, supplierName: true },
             });
-            const poIdByPoNo = new Map(createdPos.map((p) => [p.poNo, p.id]));
+            const poIdByKey = new Map(
+                createdPos.map((p) => [poKey(p.piNo, p.lcNo, p.supplierName), p.id])
+            );
 
-            // 3. Items (one per supplier + count + composition)
+            // 3. Items (one per PI + count + composition)
             const itemRows: { yarnPoId: number; yarnCount: string; composition: string; poQty: number }[] = [];
             for (const po of toCreate) {
-                const yarnPoId = poIdByPoNo.get(po.poNo);
-                if (yarnPoId === undefined) throw new Error(`PI ${po.poNo} was not created`);
+                const yarnPoId = poIdByKey.get(poKey(po.piNo, po.lcNo, po.supplierName));
+                if (yarnPoId === undefined) {
+                    throw new Error(`PI ${po.piNo} / LC ${po.lcNo} (${po.supplierName}) was not created`);
+                }
                 for (const it of po.items.values()) {
                     itemRows.push({ yarnPoId, yarnCount: it.yarnCount, composition: it.composition, poQty: it.poQty });
                 }
@@ -180,7 +205,7 @@ const uploadSpinningOpeningStock = async (
             result.itemsCreated = itemRows.length;
 
             const createdItems = await tx.yarnPoItems.findMany({
-                where: { yarnPoId: { in: [...poIdByPoNo.values()] } },
+                where: { yarnPoId: { in: [...new Set(poIdByKey.values())] } },
                 select: { id: true, yarnPoId: true, yarnCount: true, composition: true },
             });
             const itemIdByKey = new Map(
@@ -190,10 +215,12 @@ const uploadSpinningOpeningStock = async (
             // 4. Movements (one per sheet row) -> "Received From Spinning"
             const movementRows: Prisma.spinningYarnMovementCreateManyInput[] = [];
             for (const po of toCreate) {
-                const yarnPoId = poIdByPoNo.get(po.poNo) as number;
+                const yarnPoId = poIdByKey.get(poKey(po.piNo, po.lcNo, po.supplierName)) as number;
                 for (const m of po.movements) {
                     const yarnPoItemsId = itemIdByKey.get(`${yarnPoId}||${m.itemKey}`);
-                    if (yarnPoItemsId === undefined) throw new Error(`Item missing for ${po.poNo} / ${m.itemKey}`);
+                    if (yarnPoItemsId === undefined) {
+                        throw new Error(`Item missing for PI ${po.piNo} / LC ${po.lcNo} / ${m.itemKey}`);
+                    }
                     movementRows.push({
                         yarnPoItemsId,
                         movementType: OPENING_MOVEMENT_TYPE,
@@ -248,7 +275,7 @@ export const uploadYarnAndYdStockData = async (
 
     try {
         // ==========================================
-        // 1. Process Yarn Stock  ->  spinningYarnMovement
+        // 1. Process Yarn Stock  ->  PI (piNo, lcNo) / items / spinningYarnMovement
         // ==========================================
         if (yarnStockRows.length > 0) {
             emitProgress("yarn-stock-progress", {
@@ -273,7 +300,11 @@ export const uploadYarnAndYdStockData = async (
                 const qty = parseQty(row.physicalBalanceQty);
                 if (!Number.isFinite(qty) || qty <= 0) {
                     summary.yarnStockSkipped++;
-                    summary.errors.push({ rowIndex: index + 1, tableName: "Yarn Stock", message: "Physical balance qty is missing, zero or not a number" });
+                    summary.errors.push({
+                        rowIndex: index + 1,
+                        tableName: "Yarn Stock",
+                        message: `Physical yarn qty is missing, zero, negative or not a number (${supplier} / ${count} / lot ${row.lotNo} / qty ${row.physicalBalanceQty})`,
+                    });
                     return false;
                 }
                 return true;
@@ -288,7 +319,7 @@ export const uploadYarnAndYdStockData = async (
                 summary.errors.push({
                     rowIndex: 0,
                     tableName: "Yarn Stock",
-                    message: `Opening PI ${skipped.poNo} (${skipped.supplierName}) already exists — ${skipped.rows} rows skipped`,
+                    message: `PI ${skipped.piNo} / LC ${skipped.lcNo} (${skipped.supplierName}) already exists — ${skipped.rows} rows skipped`,
                 });
             }
 
@@ -296,7 +327,7 @@ export const uploadYarnAndYdStockData = async (
             console.log(
                 `✅ Yarn Stock: created ${yarnResult.posCreated} PIs, ${yarnResult.itemsCreated} items, ` +
                 `${yarnResult.movementsInserted} "Received From Spinning" movements ` +
-                `(${yarnResult.skippedPos.length} suppliers skipped, already imported)`
+                `(${yarnResult.skippedPos.length} PIs skipped, already imported)`
             );
 
             emitProgress("yarn-stock-progress", {
@@ -321,7 +352,7 @@ export const uploadYarnAndYdStockData = async (
             const validYdRows = ydStockRows.filter((row, index) => {
                 const count = row.count?.trim();
                 const buyer = row.buyer?.trim();
-                
+
                 if (!count || !buyer || count.toLowerCase() === 'n/a' || buyer.toLowerCase() === 'n/a') {
                     summary.ydStockSkipped++;
                     summary.errors.push({ rowIndex: index + 1, tableName: "YD Stock", message: "Missing or invalid count or buyer" });
