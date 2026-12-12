@@ -1,5 +1,6 @@
 import type { Request, Response } from "express";
 import prisma from "../../database/prismaClient/prisma";
+import { getRedisCached } from "../../utils/redisReadCache";
 
 // Bangladesh = UTC+6. Used ONLY for timestamp columns (deliveryDate).
 // Date-only columns (newWorkOrderPlaceDate) use plain UTC midnight (offset 0).
@@ -89,7 +90,9 @@ export const getDeliveryTotals = async (req: Request, res: Response) => {
         // date-only range (newWorkOrderPlaceDate): plain UTC days, no shift
         const { range: placeDateRange } = buildDateRange(req.query, 0);
 
-        const [workOrderAgg, deliveryGroups] = await Promise.all([
+        const cacheKey = `delivery-totals:${orderType}:${str(req.query.month)}:${str(req.query.fromDate)}:${str(req.query.toDate)}`;
+        const merged = await getRedisCached(cacheKey, async () => {
+            const [workOrderAgg, deliveryGroups] = await Promise.all([
             // Work order qty: filtered by the parent WorkOrder.newWorkOrderPlaceDate
             prisma.composition.aggregate({
                 where: {
@@ -136,6 +139,9 @@ export const getDeliveryTotals = async (req: Request, res: Response) => {
         }
 
         // always 200: the frontend shows zeros when nothing matches
+            return merged;
+        }, 10);
+
         return res.send(merged);
     } catch (err) {
         console.error("getDeliveryTotals failed:", err);
