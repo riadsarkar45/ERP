@@ -261,7 +261,7 @@ export const stockStatus = async (req: Request, res: Response) => {
 
     const [assignment, assignedCompDeliveries, spinningGroups, deliveryGroups] = await Promise.all([
       computeAssignments(),
-      prisma.composition.findMany({
+      getRedisCached("yarn-stock:summary:assigned-deliveries", () => prisma.composition.findMany({
         where: { status: ASSIGNED_STATUS, workOrder: { isCancelled: false } },
         select: {
           deliveries: {
@@ -270,19 +270,19 @@ export const stockStatus = async (req: Request, res: Response) => {
             select: { deliveryQty: true, deliveryType: true },
           },
         },
-      }),
+      }), 5),
       // Grouped without a type filter and matched in JS so type casing can never hide rows
-      prisma.spinningYarnMovement.groupBy({
+      getRedisCached("yarn-stock:summary:spinning-groups", () => prisma.spinningYarnMovement.groupBy({
         by: ["movementType"],
         where: { movementDate: { gte: stockStartDate } },
         _sum: { movementQty: true },
         _count: { _all: true },
-      }),
-      prisma.deliveries.groupBy({
+      }), 5),
+      getRedisCached("yarn-stock:summary:delivery-groups", () => prisma.deliveries.groupBy({
         by: ["deliveryType"],
         where: { deliveryDate: deliveryDateRange },
         _sum: { deliveryQty: true },
-      }),
+      }), 5),
     ]);
 
     // 1. Assigned Qty (same rules as the table)
