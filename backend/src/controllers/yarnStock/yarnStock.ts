@@ -1,5 +1,6 @@
 import type { Request, Response } from "express";
 import prisma from "../../database/prismaClient/prisma";
+import { getRedisCached } from "../../utils/redisReadCache";
 
 export const yarnStock = async (req: Request, res: Response) => {
     try {
@@ -180,7 +181,7 @@ export const ydStock = async (req: Request, res: Response) => {
         // --------------------------------------------------
         // 1. Yarn dyeing + knitting orders with their deliveries
         // --------------------------------------------------
-        const compositions = await prisma.composition.findMany({
+        const compositions = await getRedisCached("yd-stock:compositions", () => prisma.composition.findMany({
             where: {
                 orderType: {
                     in: ["yarnDyeingOrder", "knittingOrder"],
@@ -236,12 +237,12 @@ export const ydStock = async (req: Request, res: Response) => {
             orderBy: {
                 id: "desc",
             },
-        });
+        }), 5);
 
         // --------------------------------------------------
         // 2. Original stock saved in the ydStock table
         // --------------------------------------------------
-        const stockRows = (await prisma.ydStock.findMany({
+        const stockRows = (await getRedisCached("yd-stock:opening-stock", () => prisma.ydStock.findMany({
             select: {
                 id: true,
                 count: true,
@@ -256,7 +257,7 @@ export const ydStock = async (req: Request, res: Response) => {
             orderBy: {
                 id: "asc",
             },
-        })) as StockRecord[];
+        }), 5)) as StockRecord[];
 
         const ydCompositions = compositions.filter(
             (item) => item.orderType === "yarnDyeingOrder"
