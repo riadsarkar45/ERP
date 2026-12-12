@@ -1,7 +1,6 @@
 import type { Request, Response } from "express";
 import prisma from "../../database/prismaClient/prisma";
 import { structureKnittingWorkOrder } from "./knittingMisDetailStructer";
-import { getRedisCached } from "../../utils/redisReadCache";
 
 export const misDetailView = async (req: Request, res: Response) => {
     const { columnName, jobNo } = req.params as { columnName: string, jobNo: string };
@@ -16,8 +15,7 @@ export const misDetailView = async (req: Request, res: Response) => {
     try {
         switch (columnName) {
             case "knittingWorkOrder": {
-                const knittingWorkOrderDetail = await getRedisCached(`mis:detail:${columnName}:${formattedJobNo}`, async () => {
-                    const knittingOrderData = await prisma.workOrder.findMany({
+                const knittingOrderData = await prisma.workOrder.findMany({
                     where: { orderType: "knittingOrder", jobNo: formattedJobNo },
                     select: {
                         workOrderNo: true,
@@ -26,8 +24,7 @@ export const misDetailView = async (req: Request, res: Response) => {
                     }
                 });
 
-                    return structureKnittingWorkOrder(knittingOrderData);
-                }, 15);
+                const knittingWorkOrderDetail = structureKnittingWorkOrder(knittingOrderData);
 
                 if (knittingWorkOrderDetail.length === 0) {
                     return res.status(404).send({ message: "No data found", type: "error" });
@@ -189,7 +186,7 @@ export const misDetailViewByJobNo = async (req: Request, res: Response): Promise
     (config.other ?? []).forEach((t) => register(t, "other"));
 
     try {
-        const workOrders = await getRedisCached(`mis:detail-by-job:${orderType}:${jobNo}`, () => prisma.workOrder.findMany({
+        const workOrders = await prisma.workOrder.findMany({
             where: { jobNo, orderType },
             select: {
                 workOrderNo: true,
@@ -205,7 +202,7 @@ export const misDetailViewByJobNo = async (req: Request, res: Response): Promise
                     },
                 },
             },
-        }), 15);
+        });
 
         if (workOrders.length === 0) {
             return res.status(404).send({ message: "No data found", type: "error" });
