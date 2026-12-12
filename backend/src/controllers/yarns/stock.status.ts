@@ -449,6 +449,15 @@ export const yarnStockTable = async (req: Request, res: Response) => {
       }), 5),
     ]);
 
+    // Redis JSON serialization turns Date values into ISO strings. Restore Date
+    // instances before the existing stock-row date calculations use toISOString().
+    for (const movement of movements) {
+      (movement as any).movementDate = new Date((movement as any).movementDate);
+    }
+    for (const delivery of deliveries) {
+      (delivery as any).deliveryDate = new Date((delivery as any).deliveryDate);
+    }
+
     // Yarn count of a spinning movement: its own value, else the PO item's count
     const movementCount = (m: (typeof movements)[number]): string =>
       clean(m.yarnCount) || clean(m.yarnPoItems?.yarnCount);
