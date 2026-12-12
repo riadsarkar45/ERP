@@ -21,13 +21,10 @@ export const jobsByType = (groups: WorkOrderMonthlyGroup[]) => {
     for (const group of groups) {
         const date = new Date(group.workOrderPlaceDate);
         const dateKey = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
+        const monthlyCounts = jobCountByType[group.orderType] ?? {};
 
-        if (!jobCountByType[group.orderType]) {
-            jobCountByType[group.orderType] = {};
-        }
-
-        jobCountByType[group.orderType][dateKey] =
-            (jobCountByType[group.orderType][dateKey] ?? 0) + group._count._all;
+        monthlyCounts[dateKey] = (monthlyCounts[dateKey] ?? 0) + group._count._all;
+        jobCountByType[group.orderType] = monthlyCounts;
     }
 
     return jobCountByType;
