@@ -1,8 +1,9 @@
 import prisma from "../../database/prismaClient/prisma";
 
-type WorkOrderDateRow = {
-    workOrderPlaceDate: string;
+type WorkOrderMonthlyGroup = {
     orderType: string;
+    workOrderPlaceDate: string;
+    _count: { _all: number };
 };
 
 type TodayWorkOrderRow = {
@@ -10,24 +11,24 @@ type TodayWorkOrderRow = {
     compositions: { workOrderQty: number }[];
 };
 
-export const jobsByType = (jobs: WorkOrderDateRow[]) => {
-    if (!jobs || jobs.length === 0) {
+export const jobsByType = (groups: WorkOrderMonthlyGroup[]) => {
+    if (!groups || groups.length === 0) {
         return {};
     }
 
     const jobCountByType: { [type: string]: { [date: string]: number } } = {};
 
-    jobs.forEach((job) => {
-        const orderType = job.orderType;
-        const date = new Date(job.workOrderPlaceDate);
+    for (const group of groups) {
+        const date = new Date(group.workOrderPlaceDate);
         const dateKey = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
 
-        if (!jobCountByType[orderType]) {
-            jobCountByType[orderType] = {};
+        if (!jobCountByType[group.orderType]) {
+            jobCountByType[group.orderType] = {};
         }
 
-        jobCountByType[orderType][dateKey] = (jobCountByType[orderType][dateKey] ?? 0) + 1;
-    });
+        jobCountByType[group.orderType][dateKey] =
+            (jobCountByType[group.orderType][dateKey] ?? 0) + group._count._all;
+    }
 
     return jobCountByType;
 };
@@ -52,8 +53,7 @@ export const jobsByDate = async (): Promise<{ [date: string]: number }> => {
 
     const jobsDate: { [date: string]: number } = {};
 
-    // Aggregate only the rows returned by today's database query. The previous
-    // implementation accidentally iterated over every historical work order.
+    // Only aggregate the rows returned by today's database query.
     for (const workOrder of todayWorkOrders) {
         const jobDate = workOrder.workOrderPlaceDate;
         jobsDate[jobDate] = (jobsDate[jobDate] ?? 0) +
