@@ -259,7 +259,13 @@ export const stockStatus = async (req: Request, res: Response) => {
       computeAssignments(),
       prisma.composition.findMany({
         where: { status: ASSIGNED_STATUS, workOrder: { isCancelled: false } },
-        select: { deliveries: { select: { deliveryQty: true, deliveryType: true } } },
+        select: {
+          deliveries: {
+            // Assigned qty is deducted only by yarn that has actually been delivered
+            where: { deliveryDate: deliveryDateRange },
+            select: { deliveryQty: true, deliveryType: true },
+          },
+        },
       }),
       // Grouped without a type filter and matched in JS so type casing can never hide rows
       prisma.spinningYarnMovement.groupBy({
@@ -287,6 +293,9 @@ export const stockStatus = async (req: Request, res: Response) => {
         }
       }
     }
+
+    // Assigned qty is deducted only by what has actually been delivered (never below 0)
+    const remainingAssignedQty = Math.max(assignedQty - deliveredAgainstAssignment, 0);
 
     // 2. Spinning Movement
     const spinSum = (type: string): number =>
@@ -320,7 +329,12 @@ export const stockStatus = async (req: Request, res: Response) => {
     return res.status(200).json({
       success: true,
       data: {
-        assignedStock: { totalQty: round2(assignedQty), totalCount: assignment.countedCompositions },
+        assignedStock: {
+          totalQty: round2(remainingAssignedQty), // remaining = assigned - delivered
+          totalAssignedQty: round2(assignedQty), // original assigned qty
+          deliveredQty: round2(deliveredAgainstAssignment),
+          totalCount: assignment.countedCompositions,
+        },
         assignBalance: { totalQty: round2(assignBalance) },
         reservedStock: { totalQty: round2(reservedQty), totalCount: assignment.countedCompositions },
         availableStock: { totalQty: round2(availableStock), totalCount: spinningReceivedCount },
@@ -363,6 +377,10 @@ export const stockStatus = async (req: Request, res: Response) => {
 // Records whose PI / lot / yarn count could not be resolved are NOT dropped:
 // they appear as rows flagged `unresolved: true` (and their delivery ids are
 // listed in ambiguousDeliveryIds).
+//
+// assignQty in each row is the REMAINING assigned qty: assigned minus what has
+// actually been delivered (lot level, never below 0). The original assigned
+// qty is returned as totalAssignedQty.
 // --------------------------------------------------
 
 export const yarnStockTable = async (req: Request, res: Response) => {
@@ -650,19 +668,26 @@ export const yarnStockTable = async (req: Request, res: Response) => {
     }
 
     // --------------------------------------------------
-    // LOT-LEVEL TOTALS (assign balance is per lot, not per batch row)
+    // LOT-LEVEL TOTALS (assign balance / remaining assign are per lot, not per batch row)
     // --------------------------------------------------
 
     const lotTotals = new Map<
       string,
-      { received: number; returnSpinning: number; assignQty: number; returnFromKnitting: number; returnFromYd: number }
+      {
+        received: number;
+        returnSpinning: number;
+        assignQty: number;
+        returnFromKnitting: number;
+        returnFromYd: number;
+        delivered: number; // knitting + YD deliveries across all batch rows of the lot
+      }
     >();
 
     for (const row of rows.values()) {
       const key = makeKey(row.piNo, row.lot, row.yarnCount);
       let t = lotTotals.get(key);
       if (!t) {
-        t = { received: 0, returnSpinning: 0, assignQty: 0, returnFromKnitting: 0, returnFromYd: 0 };
+        t = { received: 0, returnSpinning: 0, assignQty: 0, returnFromKnitting: 0, returnFromYd: 0, delivered: 0 };
         lotTotals.set(key, t);
       }
       t.received += row.received;
@@ -670,6 +695,7 @@ export const yarnStockTable = async (req: Request, res: Response) => {
       t.assignQty += row.assignQty;
       t.returnFromKnitting += row.returnFromKnitting;
       t.returnFromYd += row.returnFromYd;
+      t.delivered += row.deliveryKnitting + row.deliveryForYd;
     }
 
     // --------------------------------------------------
@@ -682,7 +708,6 @@ export const yarnStockTable = async (req: Request, res: Response) => {
       .map((row) => {
         const received = round2(row.received);
         const returnSpinning = round2(row.returnSpinning);
-        const assignQty = round2(row.assignQty);
         const deliveryKnitting = round2(row.deliveryKnitting);
         const returnFromKnitting = round2(row.returnFromKnitting);
         const deliveryForYd = round2(row.deliveryForYd);
@@ -690,6 +715,16 @@ export const yarnStockTable = async (req: Request, res: Response) => {
 
         const totals = lotTotals.get(makeKey(row.piNo, row.lot, row.yarnCount));
         const isBaseRow = row.batchNo === "";
+
+        // Original assigned qty (this row)
+        const totalAssignedQty = round2(row.assignQty);
+
+        // Assigned qty is deducted only by delivered yarn (lot level, never below 0)
+        const remainingAssignQty =
+          isBaseRow && totals ? round2(Math.max(totals.assignQty - totals.delivered, 0)) : 0;
+
+        // Assign balance formula is unchanged: delivered yarn already reduces
+        // physical stock, so deducting it again here would double-count it.
         const assignBalance =
           isBaseRow && totals
             ? round2(
@@ -706,7 +741,8 @@ export const yarnStockTable = async (req: Request, res: Response) => {
           ...row,
           received,
           returnSpinning,
-          assignQty,
+          assignQty: remainingAssignQty, // remaining after deliveries
+          totalAssignedQty, // original assigned qty
           openingStock: 0,
           assignBalance,
           deliveryKnitting,
