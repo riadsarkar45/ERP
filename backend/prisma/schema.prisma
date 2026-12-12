@@ -65,6 +65,8 @@ model WorkOrder {
   @@index([id])
   @@index([orderType])
   @@index([factoryName])
+  @@index([jobNo])
+  // @@index([piId])
 }
 
 model YarnColorBooking {
@@ -114,6 +116,7 @@ model Composition {
   @@index([color])
   @@index([styleRequirementRowId])
   @@index([id])
+  @@index([composition, color, workOrderId, orderType, status, styleRequirementRowId, piId, unitePrice])
 }
 
 model StyleRequirement {
