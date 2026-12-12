@@ -8,21 +8,23 @@ export const dashboardController = async (_req: Request, res: Response) => {
         const dashboardData = await getRedisCached(
             "dashboard:detail",
             async () => {
-                const jobs = await prisma.workOrder.findMany({
-                    select: {
-                        orderType: true,
-                        workOrderPlaceDate: true,
-                        compositions: {
-                            select: {
-                                workOrderQty: true,
-                                composition: true,
-                            }
-                        }
-                    },
-                });
-                const jobsType = jobsByType(jobs);
-                const jobsDate = await jobsByDate(jobs);
-                return { jobsType, jobsDate };
+                // The monthly chart needs only these two scalar fields.
+                // Loading every composition here unnecessarily multiplies rows
+                // transferred from PostgreSQL and increases Node.js memory use.
+                const [jobs, jobsDate] = await Promise.all([
+                    prisma.workOrder.findMany({
+                        select: {
+                            orderType: true,
+                            workOrderPlaceDate: true,
+                        },
+                    }),
+                    jobsByDate(),
+                ]);
+
+                return {
+                    jobsType: jobsByType(jobs),
+                    jobsDate,
+                };
             },
             15,
         );
