@@ -8,21 +8,20 @@ export const dashboardController = async (_req: Request, res: Response) => {
         const dashboardData = await getRedisCached(
             "dashboard:detail",
             async () => {
-                const jobs = await prisma.workOrder.findMany({
-                    select: {
-                        orderType: true,
-                        workOrderPlaceDate: true,
-                        compositions: {
-                            select: {
-                                workOrderQty: true,
-                                composition: true,
-                            }
-                        }
-                    },
-                });
-                const jobsType = jobsByType(jobs);
-                const jobsDate = await jobsByDate(jobs);
-                return { jobsType, jobsDate };
+                // Aggregate monthly counts in PostgreSQL instead of transferring
+                // every historical work order to Node.js.
+                const [jobsByMonth, jobsDate] = await Promise.all([
+                    prisma.workOrder.groupBy({
+                        by: ["orderType", "workOrderPlaceDate"],
+                        _count: { _all: true },
+                    }),
+                    jobsByDate(),
+                ]);
+
+                return {
+                    jobsType: jobsByType(jobsByMonth),
+                    jobsDate,
+                };
             },
             15,
         );
