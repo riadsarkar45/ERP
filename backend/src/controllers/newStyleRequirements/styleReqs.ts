@@ -2,6 +2,7 @@ import type { Request, Response } from "express";
 import type { Prisma } from "@prisma/client";
 import prisma from "../../database/prismaClient/prisma";
 import { calculateOrdersForStyleSummary } from "../../utils/yarnCompStat";
+import { getRedisCached } from "../../utils/redisReadCache";
 
 const DIRECT_FIELDS = new Set([
     "jobNo",
@@ -79,7 +80,9 @@ export const styleRequirements = async (req: Request, res: Response) => {
 
         const whereClause = buildWhereClause(jobNo, filters);
 
-        const [styles, total] = await Promise.all([
+        const cacheKey = `styles:list:${jobNo ?? "all"}:${recon}:${isProd}:${style}:${filtersParam ?? ""}`;
+        const cached = await getRedisCached(cacheKey, async () => {
+            const [styles, total] = await Promise.all([
             prisma.styleRequirement.findMany({
                 where: whereClause,
                 orderBy: { id: "desc" },
@@ -188,12 +191,13 @@ export const styleRequirements = async (req: Request, res: Response) => {
             }),
         ]);
 
-        const summaryData = calculateOrdersForStyleSummary(styles);
+            return { summaryData: calculateOrdersForStyleSummary(styles), total };
+        }, 10);
         const totalMs = Number(process.hrtime.bigint() - requestStart) / 1_000_000;
 
         return res.status(200).send({
-            data: summaryData,
-            total,
+            data: cached.summaryData,
+            total: cached.total,
             type: "success",
             totalMs: `${totalMs / 1000}s`,
         });

@@ -1,5 +1,6 @@
 import type { Request, Response } from "express";
-import prisma from "../../database/prismaClient/prisma"; // Adjust path as needed
+import prisma from "../../database/prismaClient/prisma";
+import { getRedisCached } from "../../utils/redisReadCache";
 
 
 const MOVEMENT_TYPES = {
@@ -139,7 +140,7 @@ const getStockStartDate = async (): Promise<Date> => {
 const lotCountKeyOf = (l: { lotNo: string; yarnCount: string }): string =>
   JSON.stringify([normalize(l.lotNo), normalize(l.yarnCount)]);
 
-const computeAssignments = async (): Promise<AssignmentResult> => {
+const computeAssignmentsUncached = async (): Promise<AssignmentResult> => {
   const compositions = await prisma.composition.findMany({
     where: {
       workOrder: {
@@ -240,6 +241,9 @@ const computeAssignments = async (): Promise<AssignmentResult> => {
   return { lines, countedCompositions: counted.size };
 };
 
+const computeAssignments = (): Promise<AssignmentResult> =>
+  getRedisCached("yarn-stock:assignments", computeAssignmentsUncached, 5);
+
 // --------------------------------------------------
 // ENDPOINT: Stock Status Summary
 // --------------------------------------------------
@@ -257,7 +261,7 @@ export const stockStatus = async (req: Request, res: Response) => {
 
     const [assignment, assignedCompDeliveries, spinningGroups, deliveryGroups] = await Promise.all([
       computeAssignments(),
-      prisma.composition.findMany({
+      getRedisCached("yarn-stock:summary:assigned-deliveries", () => prisma.composition.findMany({
         where: { status: ASSIGNED_STATUS, workOrder: { isCancelled: false } },
         select: {
           deliveries: {
@@ -266,19 +270,19 @@ export const stockStatus = async (req: Request, res: Response) => {
             select: { deliveryQty: true, deliveryType: true },
           },
         },
-      }),
+      }), 5),
       // Grouped without a type filter and matched in JS so type casing can never hide rows
-      prisma.spinningYarnMovement.groupBy({
+      getRedisCached("yarn-stock:summary:spinning-groups", () => prisma.spinningYarnMovement.groupBy({
         by: ["movementType"],
         where: { movementDate: { gte: stockStartDate } },
         _sum: { movementQty: true },
         _count: { _all: true },
-      }),
-      prisma.deliveries.groupBy({
+      }), 5),
+      getRedisCached("yarn-stock:summary:delivery-groups", () => prisma.deliveries.groupBy({
         by: ["deliveryType"],
         where: { deliveryDate: deliveryDateRange },
         _sum: { deliveryQty: true },
-      }),
+      }), 5),
     ]);
 
     // 1. Assigned Qty (same rules as the table)
@@ -395,7 +399,7 @@ export const yarnStockTable = async (req: Request, res: Response) => {
 
     // Fetch all necessary data in parallel
     const [movements, assignment, deliveries] = await Promise.all([
-      prisma.spinningYarnMovement.findMany({
+      getRedisCached("yarn-stock:table:spinning-movements", () => prisma.spinningYarnMovement.findMany({
         where: { movementDate: { gte: stockStartDate } },
         select: {
           movementType: true,
@@ -412,9 +416,9 @@ export const yarnStockTable = async (req: Request, res: Response) => {
           },
         },
         orderBy: { movementDate: "asc" },
-      }),
+      }), 5),
       computeAssignments(),
-      prisma.deliveries.findMany({
+      getRedisCached("yarn-stock:table:deliveries", () => prisma.deliveries.findMany({
         where: {
           deliveryDate: deliveryDateRange,
           OR: [
@@ -442,8 +446,17 @@ export const yarnStockTable = async (req: Request, res: Response) => {
             },
           },
         },
-      }),
+      }), 5),
     ]);
+
+    // Redis JSON serialization turns Date values into ISO strings. Restore Date
+    // instances before the existing stock-row date calculations use toISOString().
+    for (const movement of movements) {
+      (movement as any).movementDate = new Date((movement as any).movementDate);
+    }
+    for (const delivery of deliveries) {
+      (delivery as any).deliveryDate = new Date((delivery as any).deliveryDate);
+    }
 
     // Yarn count of a spinning movement: its own value, else the PO item's count
     const movementCount = (m: (typeof movements)[number]): string =>
@@ -572,10 +585,10 @@ export const yarnStockTable = async (req: Request, res: Response) => {
     });
 
     const piMasters = piNumbers.size
-      ? await prisma.yarnPoModel.findMany({
+      ? await getRedisCached("yarn-stock:table:pi-metadata:"+Array.from(piNumbers).sort().join("|"), () => prisma.yarnPoModel.findMany({
           where: { piNo: { in: Array.from(piNumbers) } },
           select: { piNo: true, lcNo: true, supplierName: true },
-        })
+        }), 5)
       : [];
 
     const piMetadata = new Map<string, PiMetadata>();

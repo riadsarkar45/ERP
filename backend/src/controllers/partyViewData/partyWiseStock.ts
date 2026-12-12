@@ -1,5 +1,6 @@
 import type { Request, Response } from "express";
 import prisma from "../../database/prismaClient/prisma";
+import { getRedisCached } from "../../utils/redisReadCache";
 
 /* ------------------------------------------------------------------ */
 /* Types                                                               */
@@ -479,7 +480,7 @@ export const getFactoryPivotData = async (req: Request, res: Response) => {
         }
 
         // Main Query
-        const deliveries = await prisma.deliveries.findMany({
+        const deliveries = await getRedisCached(`party-stock:factory-pivot:${JSON.stringify({ factory: normalizedFactory.toLowerCase(), orderType: rawOrderType || "all", fromDate: req.query.fromDate || "", toDate: req.query.toDate || "", months: req.query.months || "" })}`, () => prisma.deliveries.findMany({
             where: {
                 ...deliveryWhere,
                 // If a specific order type is selected, ensure the parent Work Order matches the factory
@@ -525,7 +526,7 @@ export const getFactoryPivotData = async (req: Request, res: Response) => {
                 },
             },
             orderBy: { deliveryDate: "desc" },
-        });
+        }), 8);
 
         console.log(`🔍 Found ${deliveries.length} deliveries for factory: "${normalizedFactory}" (${rawOrderType || "all"})`);
 
@@ -612,7 +613,7 @@ export const partyWiseStock = async (req: Request, res: Response) => {
         const types = ORDER_DELIVERY_TYPES[orderType];
         const deliveryWhere: any = { deliveryType: { in: types }, ...(hasDateFilter ? { AND: and } : {}) };
 
-        const data = await prisma.workOrder.findMany({
+        const data = await getRedisCached(`party-stock:factory-summary:${JSON.stringify({ orderType, fromDate: req.query.fromDate || "", toDate: req.query.toDate || "", months: req.query.months || "" })}`, () => prisma.workOrder.findMany({
             where: {
                 orderType,
                 compositions: { some: { deliveries: { some: deliveryWhere } } },
@@ -632,7 +633,7 @@ export const partyWiseStock = async (req: Request, res: Response) => {
                     },
                 },
             },
-        });
+        }), 8);
 
         const factories = new Map<string, { factoryName: string; totals: Map<string, number> }>();
         const monthSet = new Set<string>();

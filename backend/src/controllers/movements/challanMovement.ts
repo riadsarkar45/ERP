@@ -1,5 +1,6 @@
 import type { Request, Response } from "express";
 import prisma from "../../database/prismaClient/prisma";
+import { getRedisCached } from "../../utils/redisReadCache";
 
 // ----- Limits -----
 const MAX_PAGE_SIZE = 100;
@@ -132,13 +133,16 @@ export const challanMovement = async (req: Request, res: Response) => {
     if (filters.color) where.color = { in: filters.color };
 
     try {
-        const compositions = await prisma.composition.findMany({
+        const cacheKey = `challan-movement:${JSON.stringify({
+            orderType, noOrderType, deliveryStatus, limit: paged ? limit : LEGACY_TAKE,
+            cursor: cursorId, filters: filtersRaw ?? "", challanMonths: challanMonths ?? "",
+        })}`;
+        const compositions = await getRedisCached(cacheKey, () => prisma.composition.findMany({
             where,
             // Stable, unique ordering is REQUIRED for cursor paging (newest first).
             orderBy: { id: "desc" },
             ...(paged
                 ? {
-                    // one extra row tells us whether another page exists
                     take: limit + 1,
                     ...(cursorId !== null && { cursor: { id: cursorId as any }, skip: 1 }),
                 }
@@ -152,35 +156,19 @@ export const challanMovement = async (req: Request, res: Response) => {
                 yarnCount: true,
                 lotNo: true,
                 piId: true,
-                yarnColors: {
-                    select: {
-                        color: true,
-                    }
-                }
-                ,
-                workOrder: {
-                    select: {
-                        jobNo: true,
-                        factoryName: true,
-                    }
-                },
+                yarnColors: { select: { color: true } },
+                workOrder: { select: { jobNo: true, factoryName: true } },
                 deliveries: {
-                    // the same filters apply to the nested deliveries, so only matching rows are sent
                     where: deliveryWhere,
                     orderBy: { createdAt: "desc" },
                     select: {
-                        deliveryQty: true,
-                        deliveryDate: true,
-                        deliveryType: true,
-                        id: true,
-                        challanNo: true,
-                        toFactory: true,
-                        fromFactory: true,
+                        deliveryQty: true, deliveryDate: true, deliveryType: true,
+                        id: true, challanNo: true, toFactory: true, fromFactory: true,
                         deliveryStatus: true,
-                    }
-                }
+                    },
+                },
             },
-        });
+        }), deliveryStatus === "inTransit" ? 5 : 8);
 
         const hasMore = paged && compositions.length > limit;
         const data = hasMore ? compositions.slice(0, limit) : compositions;

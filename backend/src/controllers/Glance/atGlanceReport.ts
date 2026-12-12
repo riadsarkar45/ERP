@@ -1,11 +1,13 @@
 import type { Request, Response } from "express";
 import prisma from "../../database/prismaClient/prisma";
 import { calculateOrdersForStyleSummary } from "../../utils/yarnCompStat";
+import { getRedisCached } from "../../utils/redisReadCache";
 
 export const GlanceReport = async (req: Request, res: Response) => {
 
     try {
-        const styles = await prisma.styleRequirement.findMany({
+        const summaryData = await getRedisCached("glance:report", async () => {
+            const styles = await prisma.styleRequirement.findMany({
             orderBy: { id: "desc" },
             select: {
                 salesContact: true,
@@ -56,7 +58,8 @@ export const GlanceReport = async (req: Request, res: Response) => {
 
         // const reportHandler = await glanceReportHandler(data)
 
-        const summaryData = calculateOrdersForStyleSummary(styles);
+            return calculateOrdersForStyleSummary(styles);
+        }, 15);
 
         res.status(200).send({
             data: summaryData,

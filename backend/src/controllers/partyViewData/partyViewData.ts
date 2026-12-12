@@ -3,6 +3,7 @@
     import { Prisma } from "@prisma/client";
     import prisma from "../../database/prismaClient/prisma";
     import { getDeliveryBreakdownByType, getUniqueFactoryNames } from "../../utils/yarnCompStat";
+    import { getRedisCached } from "../../utils/redisReadCache";
 
     export const partyViewData = async (req: Request, res: Response) => {
         const { factoryName } = req.params as { factoryName: string | undefined };
@@ -82,7 +83,9 @@
 
             const hasFilter = Object.keys(whereClause).length > 0;
 
-            const styles = await prisma.styleRequirement.findMany({
+            const cacheKey = `party-data:${orderType?.trim() || "all"}:${factoryName?.trim() || "all"}`;
+            const grouped = await getRedisCached(cacheKey, async () => {
+                const styles = await prisma.styleRequirement.findMany({
                 where: hasFilter
                     ? {
                         workOrders: {
@@ -132,15 +135,16 @@
                 },
             });
 
-            if (styles.length === 0) {
+                if (styles.length === 0) return null;
+                return getDeliveryBreakdownByType(styles);
+            }, 15);
+
+            if (!grouped) {
                 return res.status(404).send({
                     message: "No style requirements found",
                     type: "error",
                 });
             }
-
-            // Existing function is used here
-            const grouped = getDeliveryBreakdownByType(styles);
 
             return res.status(200).send({
                 data: grouped,
