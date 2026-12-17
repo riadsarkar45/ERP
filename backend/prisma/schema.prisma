@@ -54,6 +54,7 @@ model WorkOrder {
   revisedBy                 String                     @default("NULL")
   revisionCount             String                     @default("0")
   workOrderApprovalRequests workOrderApprovalRequest[]
+  // @@index([piId])
 
   @@index([yarnCount])
   @@index([machineDia])
@@ -66,7 +67,6 @@ model WorkOrder {
   @@index([orderType])
   @@index([factoryName])
   @@index([jobNo])
-  // @@index([piId])
 }
 
 model YarnColorBooking {
@@ -642,4 +642,45 @@ model PettyCashExpense {
 
   @@index([reportId])
   @@map("petty_cash_expenses")
+}
+
+model StyleCosting {
+  id         Int      @id @default(autoincrement())
+  status     String   @default("DRAFT")
+  holdReason String?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  editDetails      styleCostingDetails[]
+  accessoryDetails styleCostingAccessoriesDetails[]
+}
+
+model styleCostingDetails {
+  id             Int      @id @default(autoincrement())
+  styleCostingId Int
+  section        String
+  fieldName      String
+  item           String?
+  oldValue       String
+  newValue       String
+  createdAt      DateTime @default(now())
+
+  styleCosting StyleCosting @relation(fields: [styleCostingId], references: [id], onDelete: Cascade)
+
+  @@index([styleCostingId])
+}
+
+model styleCostingAccessoriesDetails {
+  id             Int      @id @default(autoincrement())
+  styleCostingId Int
+  section        String
+  fieldName      String
+  item           String?
+  oldValue       String
+  newValue       String
+  createdAt      DateTime @default(now())
+
+  styleCosting StyleCosting @relation(fields: [styleCostingId], references: [id], onDelete: Cascade)
+
+  @@index([styleCostingId])
 }

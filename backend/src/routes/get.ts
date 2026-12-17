@@ -54,6 +54,7 @@ import { quarterlyDetail, quarterlyMonths, quarterlySummary } from "../controlle
 import { verifyChallanQty } from "../controllers/movements/verify.challan.qty";
 import { stockStatus, yarnStockTable } from "../controllers/yarns/stock.status";
 import { getLotsAndYarnCounts } from "../controllers/yarns/get.lots.for.work.order";
+import { getStyles } from "../controllers/style-costing/getStyles";
 // import { getLotsAndYarnCounts } from "../controllers/yarns/get.lots.for.work.order";
 
 const getRouters = express.Router();
@@ -334,6 +335,9 @@ getRouters.get(
 
 getRouters.get('/yarn-stock/table', yarnStockTable)
 
+
+getRouters.get('/submitted-costing-detail/:costingType', getStyles) // list
+getRouters.get('/submitted-costing-detail/:costingType/:id', getStyles) // single
 
 getRouters.get("/quarterly-balance/:orderType/months", quarterlyMonths);
 getRouters.get("/quarterly-balance/:orderType/summary", quarterlySummary);
