@@ -12,54 +12,41 @@ export const getContractJob = async (req: Request, res: Response) => {
     }
 
     try {
-        const selectFields = {
-            jobNo: true,
-            styleNo: true,
-            rows: {
-                select: {
-                    id: true,
-                    orderQty: true,
-                    composition: true,
-                },
-            },
-        } as const;
-
-        // 1. First search by Job No
-        const jobResults = await prisma.styleRequirement.findMany({
+        // One query that matches Job No OR Style No, so every matching
+        // record (and every fabrication row) is returned.
+        const results = await prisma.styleRequirement.findMany({
             where: {
-                jobNo: {
-                    contains: jobNo,
-                    mode: "insensitive",
+                OR: [
+                    { jobNo: { contains: jobNo, mode: "insensitive" } },
+                    { styleNo: { contains: jobNo, mode: "insensitive" } },
+                ],
+            },
+            select: {
+                id: true,
+                jobNo: true,
+                styleNo: true,
+                buyerName: true,
+                rows: {
+                    select: {
+                        id: true,
+                        orderQty: true,
+                        composition: true,
+                        color: true,
+                        processLoss: true,
+                    },
                 },
             },
-            select: selectFields,
+            orderBy: { jobNo: "asc" },
         });
 
-        if (jobResults.length > 0) {
-            return res.status(200).send(jobResults);
+        if (results.length > 0) {
+            return res.status(200).send(results);
         }
 
-        // 2. If Job No is not found, search by Style No
-        const styleResults = await prisma.styleRequirement.findMany({
-            where: {
-                styleNo: {
-                    contains: jobNo,
-                    mode: "insensitive",
-                },
-            },
-            select: selectFields,
-        });
-
-        if (styleResults.length > 0) {
-            return res.status(200).send(styleResults);
-        }
-
-        // 3. Neither Job No nor Style No found
         return res.status(404).send({
             message: "No matching Job No or Style No found",
             type: "error",
         });
-
     } catch (error) {
         console.error("getContractJob error:", error);
 

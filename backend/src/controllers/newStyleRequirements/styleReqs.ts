@@ -18,10 +18,11 @@ type StyleFilters = Record<string, string[]>;
 
 const buildWhereClause = (
     jobNo: string | undefined,
-    filters: StyleFilters | undefined
+    filters: StyleFilters | undefined,
+    submitted: boolean = false // true => submitted reconciliations, false => pending
 ): Prisma.StyleRequirementWhereInput => {
     const where: any = {
-        isReconciliationDone: false,
+        isReconciliationDone: submitted,
         ...(jobNo ? { jobNo } : {}),
     };
 
@@ -64,6 +65,7 @@ export const styleRequirements = async (req: Request, res: Response) => {
         const recon = req.query.reconciliation === "true";
         const isProd = req.query.productionSummary === "true";
         const style = req.query.styleRequirement === "true";
+        const submittedReconciliation = req.query.submitted === "true";
         const { filters: filtersParam } = req.query as { filters?: string };
 
         let filters: StyleFilters | undefined;
@@ -78,122 +80,141 @@ export const styleRequirements = async (req: Request, res: Response) => {
             }
         }
 
-        const whereClause = buildWhereClause(jobNo, filters);
+        const whereClause = buildWhereClause(
+            jobNo,
+            filters,
+            submittedReconciliation
+        );
 
-        const cacheKey = `styles:list:${jobNo ?? "all"}:${recon}:${isProd}:${style}:${filtersParam ?? ""}`;
-        const cached = await getRedisCached(cacheKey, async () => {
-            const [styles, total] = await Promise.all([
-            prisma.styleRequirement.findMany({
-                where: whereClause,
-                orderBy: { id: "desc" },
-                take: 40,
-                select: {
-                    ...(isProd || recon || style
-                        ? {
-                              buyerName: true,
-                              jobNo: true,
-                              poNo: true,
-                              hodDate: true,
-                          }
-                        : {}),
-                    processLoss: true,
-                    styleNo: true,
-                    salesContact: true,
-                    ...(recon && {
-                        dateOfReconciliation: true,
-                    }),
-                    id: true,
-                    rows: {
-                        where: isProd
-                            ? {
-                                  orderQty: {
-                                      gt: 0,
-                                  },
-                              }
-                            : {},
-                        // Stable order so report rows never shuffle between requests
-                        orderBy: { id: "asc" },
+        // submittedReconciliation is part of the key so pending and submitted
+        // requests never share a cached result
+        const cacheKey = `styles:list:${jobNo ?? "all"}:${recon}:${isProd}:${style}:${submittedReconciliation}:${filtersParam ?? ""}`;
+
+        const cached = await getRedisCached(
+            cacheKey,
+            async () => {
+                const [styles, total] = await Promise.all([
+                    prisma.styleRequirement.findMany({
+                        where: whereClause,
+                        // Submitted: newest reconciliations first. Pending: newest created first.
+                        orderBy: submittedReconciliation
+                            ? [{ dateOfReconciliation: "desc" }, { id: "desc" }]
+                            : [{ id: "desc" }],
+                        take: 40,
                         select: {
-                            id: true,
                             ...(isProd || recon || style
                                 ? {
-                                      color: true,
-                                      orderQty: true,
-                                  }
+                                    buyerName: true,
+                                    jobNo: true,
+                                    poNo: true,
+                                    hodDate: true,
+                                }
                                 : {}),
-                            composition: true,
-                            finishDia: true,
-                            finishRequiredQty: true,
-                            additional: true,
                             processLoss: true,
+                            styleNo: true,
+                            salesContact: true,
                             ...(recon && {
-                                reconciliation: {
-                                    select: {
-                                        id: true,
-                                        submittedDate: true,
-                                        actualCuttingQty: true,
-                                        cadConsumption: true,
-                                        cuttingToSewingInput: true,
-                                        fabricIssueCuttingDept: true,
-                                        finishInputQty: true,
-                                        finishOutputQty: true,
-                                        note: true,
-                                        packingInputQty: true,
-                                        packingOutputQty: true,
-                                        physicalFound: true,
-                                        physicalFoundLeftOver: true,
-                                        plannedCuttingQty: true,
-                                        plannedLeftOverQty: true,
-                                        sewingInputQty: true,
-                                        sewingOutputQty: true,
-                                        shippedQty: true,
-                                        manufacturingUnite: true,
-                                        sentForEmbellishment: true,
-                                        receivedFromEmbellishment: true,
-                                        aGradeLeftover: true,
-                                        bGradeLeftover: true,
-                                        intactFabricKg: true,
-                                        // remarks: true,
-                                    },
-                                },
+                                dateOfReconciliation: true,
                             }),
-                        },
-                    },
-                    ...(!isProd && {
-                        workOrders: {
-                            where: { isCancelled: false },
-                            select: {
-                                id: true, // needed for the unlinked/warning report
-                                orderType: true,
-                                compositions: {
-                                    select: {
-                                        id: true,
-                                        styleRequirementRowId: true,
-                                        color: true,
-                                        composition: true,
-                                        workOrderQty: true,
-                                        additional: true,
-                                        deliveries: {
+                            id: true,
+                            rows: {
+                                where: isProd
+                                    ? {
+                                        orderQty: {
+                                            gt: 0,
+                                        },
+                                    }
+                                    : {},
+                                // Stable order so report rows never shuffle between requests
+                                orderBy: { id: "asc" },
+                                select: {
+                                    id: true,
+                                    ...(isProd || recon || style
+                                        ? {
+                                            color: true,
+                                            orderQty: true,
+                                        }
+                                        : {}),
+                                    composition: true,
+                                    finishDia: true,
+                                    finishRequiredQty: true,
+                                    additional: true,
+                                    processLoss: true,
+                                    ...(recon && {
+                                        reconciliation: {
                                             select: {
-                                                deliveryType: true,
-                                                deliveryQty: true,
+                                                id: true,
+                                                submittedDate: true,
+                                                actualCuttingQty: true,
+                                                cadConsumption: true,
+                                                cuttingToSewingInput: true,
+                                                fabricIssueCuttingDept: true,
+                                                finishInputQty: true,
+                                                finishOutputQty: true,
+                                                note: true,
+                                                packingInputQty: true,
+                                                packingOutputQty: true,
+                                                physicalFound: true,
+                                                physicalFoundLeftOver: true,
+                                                plannedCuttingQty: true,
+                                                plannedLeftOverQty: true,
+                                                sewingInputQty: true,
+                                                sewingOutputQty: true,
+                                                shippedQty: true,
+                                                manufacturingUnite: true,
+                                                sentForEmbellishment: true,
+                                                receivedFromEmbellishment: true,
+                                                aGradeLeftover: true,
+                                                bGradeLeftover: true,
+                                                intactFabricKg: true,
+                                                // remarks: true,
+                                            },
+                                        },
+                                    }),
+                                },
+                            },
+                            ...(!isProd && {
+                                workOrders: {
+                                    where: { isCancelled: false },
+                                    select: {
+                                        id: true, // needed for the unlinked/warning report
+                                        orderType: true,
+                                        compositions: {
+                                            select: {
+                                                id: true,
+                                                styleRequirementRowId: true,
+                                                color: true,
+                                                composition: true,
+                                                workOrderQty: true,
+                                                additional: true,
+                                                deliveries: {
+                                                    select: {
+                                                        deliveryType: true,
+                                                        deliveryQty: true,
+                                                    },
+                                                },
                                             },
                                         },
                                     },
                                 },
-                            },
+                            }),
                         },
                     }),
-                },
-            }),
-            prisma.styleRequirement.count({
-                where: whereClause,
-            }),
-        ]);
+                    prisma.styleRequirement.count({
+                        where: whereClause,
+                    }),
+                ]);
 
-            return { summaryData: calculateOrdersForStyleSummary(styles), total };
-        }, 10);
-        const totalMs = Number(process.hrtime.bigint() - requestStart) / 1_000_000;
+                return {
+                    summaryData: calculateOrdersForStyleSummary(styles),
+                    total,
+                };
+            },
+            10
+        );
+
+        const totalMs =
+            Number(process.hrtime.bigint() - requestStart) / 1_000_000;
 
         return res.status(200).send({
             data: cached.summaryData,
@@ -214,6 +235,7 @@ export const getGlanceFilterOptions = async (req: Request, res: Response) => {
     try {
         const { columnName } = req.params as { columnName: string };
         const { filters: filtersParam } = req.query as { filters?: string };
+        const submitted = req.query.submitted === "true";
 
         let otherFilters: StyleFilters | undefined;
         if (filtersParam) {
@@ -240,7 +262,8 @@ export const getGlanceFilterOptions = async (req: Request, res: Response) => {
             });
         }
 
-        const scopingWhere = buildWhereClause(undefined, otherFilters);
+        // Dropdown values come from the same set (pending or submitted) as the list
+        const scopingWhere = buildWhereClause(undefined, otherFilters, submitted);
 
         let values: string[] = [];
 
