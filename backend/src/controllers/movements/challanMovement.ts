@@ -156,6 +156,7 @@ export const challanMovement = async (req: Request, res: Response) => {
                 yarnCount: true,
                 lotNo: true,
                 piId: true,
+                yarnComposition: true,
                 yarnColors: { select: { color: true } },
                 workOrder: { select: { jobNo: true, factoryName: true } },
                 deliveries: {
@@ -288,6 +289,12 @@ export const challanMovementByChallanNo = async (req: Request, res: Response) =>
                 },
                 select: {
                     composition: true,
+                    lotNo: true,
+                    piId: true,
+                    yarnComposition: true,
+                    yarnCount: true,
+                    machineDia: true,
+                    unitePrice: true,
 
                     deliveries: {
                         where: { challanNo: Number(challanNo) },

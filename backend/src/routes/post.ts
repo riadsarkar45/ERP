@@ -22,6 +22,8 @@ import { yarnDyeDeliveries } from "../controllers/deliveries/yarn.dye.deliveries
 import { createGreyReceivedBatch } from "../controllers/deliveries/greyReceivedBatch";
 import { savePettyCashReport } from "../controllers/pettyCash/savePettyCash";
 import { getStyleCosting } from "../controllers/style-costing/styleCosting";
+import { saveMonthlyExpenses } from "../controllers/monthly.expenses/monthly.expenses";
+import { saveNeedleRecords } from "../controllers/nedlesRecord/needlesRecord";
 
 const router = express.Router();
 
@@ -76,6 +78,10 @@ router.post("/grey-received-batch", responseTimeMonitor, authenticate, createGre
 router.post("/save-petty-cash", responseTimeMonitor, authenticate, savePettyCashReport);
 
 router.post("/save-style-costing", getStyleCosting);
+
+router.post("/save-monthly-expenses", saveMonthlyExpenses)
+
+router.post("/save-needle-records", saveNeedleRecords)
 
 
 export default router;

@@ -55,6 +55,9 @@ import { verifyChallanQty } from "../controllers/movements/verify.challan.qty";
 import { stockStatus, yarnStockTable } from "../controllers/yarns/stock.status";
 import { getLotsAndYarnCounts } from "../controllers/yarns/get.lots.for.work.order";
 import { getStyles } from "../controllers/style-costing/getStyles";
+import { savedPettyCash } from "../controllers/pettyCash/getSavedPettyCash";
+import { getMonthlyExpenses } from "../controllers/monthly.expenses/get.expenses";
+import { getSavedRecords } from "../controllers/nedlesRecord/savedRecords";
 // import { getLotsAndYarnCounts } from "../controllers/yarns/get.lots.for.work.order";
 
 const getRouters = express.Router();
@@ -277,6 +280,8 @@ getRouters.get("/get-contractual-job-summary/:workingStation", responseTimeMonit
 
 getRouters.get("/all-responsible-users/:section/:responsibleType", getResponsibleUsers);
 
+getRouters.get("/petty-cash", authenticate, savedPettyCash)
+
 // getRouters.get("/debit-notes", listDebitNotes);
 getRouters.get("/debit-notes/:id", authenticate, getDebitNote);
 getRouters.delete("/debit-notes/:id", authenticate, deleteDebitNote);
@@ -343,7 +348,9 @@ getRouters.get("/quarterly-balance/:orderType/months", quarterlyMonths);
 getRouters.get("/quarterly-balance/:orderType/summary", quarterlySummary);
 getRouters.get("/quarterly-balance/:orderType/detail", quarterlyDetail);
 
+getRouters.get("/get-monthly-expenses", getMonthlyExpenses)
 
+getRouters.get("/get-saved-records", getSavedRecords)
 
 
 export default getRouters;

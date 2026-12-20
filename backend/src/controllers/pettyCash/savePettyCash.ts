@@ -1,115 +1,55 @@
+import type { Request, Response } from "express"
+import { Prisma } from "@prisma/client"
+import prisma from "../../database/prismaClient/prisma"
+import { parseSavePayload } from "./pettyCashShared"
 
-import type { Request, Response } from "express";
-import prisma from "../../database/prismaClient/prisma";
+const MAX_ATTEMPTS = 2
 
 export const savePettyCashReport = async (req: Request, res: Response) => {
-    try {
-        const { date, ...payload } = req.body
+    const parsed = parseSavePayload(req.body)
 
-        if (!date) {
-            return res.status(400).json({
-                message: 'Date is required.',
-            })
-        }
-
-        const reportDate = new Date(`${date}T00:00:00.000Z`)
-
-        if (Number.isNaN(reportDate.getTime())) {
-            return res.status(400).json({
-                message: 'Invalid date.',
-            })
-        }
-
-        const allowedFields = [
-            'openingBalance',
-            'cashReceived',
-            'expenses',
-        ]
-
-        const invalidFields = Object.keys(payload).filter(
-            (key) => !allowedFields.includes(key),
-        )
-
-        if (invalidFields.length > 0) {
-            return res.status(400).json({
-                message: 'Invalid payload fields.',
-                fields: invalidFields,
-            })
-        }
-
-        if (
-            'cashReceived' in payload &&
-            !Array.isArray(payload.cashReceived)
-        ) {
-            return res.status(400).json({
-                message: 'cashReceived must be an array.',
-            })
-        }
-
-        if (
-            'expenses' in payload &&
-            !Array.isArray(payload.expenses)
-        ) {
-            return res.status(400).json({
-                message: 'expenses must be an array.',
-            })
-        }
-
-        const result = await prisma.$transaction(async (tx) => {
-            const existing = await tx.pettyCashReport.findUnique({
-                where: { date: reportDate },
-                select: { id: true },
-            })
-
-            const updateData: Record<string, any> = {}
-
-            if ('openingBalance' in payload) {
-                updateData.openingBalance = payload.openingBalance
-            }
-
-            if ('cashReceived' in payload) {
-                updateData.cashReceived = {
-                    deleteMany: {},
-                    create: payload.cashReceived.map((item: { amount: number; comments: string | null }) => ({
-                        amount: item.amount,
-                        comments: item.comments || null,
-                    })),
-                }
-            }
-
-            if ('expenses' in payload) {
-                updateData.expenses = {
-                    deleteMany: {},
-                    create: payload.expenses.map((item: { head: string; amount: number; comments: string | null }) => ({
-                        head: item.head,
-                        amount: item.amount,
-                        comments: item.comments || null,
-                    })),
-                }
-            }
-
-            if (existing) {
-                return tx.pettyCashReport.update({
-                    where: { id: existing.id },
-                    data: updateData,
-                    include: {
-                        cashReceived: true,
-                        expenses: true,
-                    },
-                })
-            }
-
-            return tx.pettyCashReport.create({
-                data: {
-                    date: reportDate,
-                    ...updateData,
-                },
-                include: {
-                    cashReceived: true,
-                    expenses: true,
-                },
-            })
+    if (!parsed.ok) {
+        return res.status(400).json({
+            success: false,
+            message: parsed.message,
         })
+    }
+
+    const { factory, reportDate, openingBalance, cashRows, expenseRows } =
+        parsed.data
+
+    // Only the fields that were sent are written.
+    // Child rows are always ADDED; existing rows of that day are never deleted.
+    const writeData = {
+        ...(openingBalance !== undefined && { openingBalance }),
+        ...(cashRows.length > 0 && { cashReceived: { create: cashRows } }),
+        ...(expenseRows.length > 0 && { expenses: { create: expenseRows } }),
+    }
+
+    try {
+        let result = null
+
+        for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+            try {
+                // One atomic query: create the day, or add to the existing day.
+                result = await prisma.pettyCashReport.upsert({
+                    where: { factory_date: { factory, date: reportDate } },
+                    create: { factory, date: reportDate, ...writeData },
+                    update: writeData,
+                    include: { cashReceived: true, expenses: true },
+                })
+
+                break
+            } catch (error) {
+                // Two saves for the same factory + day at the same moment:
+                // the second attempt finds the row and updates it.
+                const isRace =
+                    error instanceof Prisma.PrismaClientKnownRequestError &&
+                    error.code === 'P2002'
+
+                if (!isRace || attempt === MAX_ATTEMPTS) throw error
+            }
+        }
 
         return res.status(200).json({
             success: true,
