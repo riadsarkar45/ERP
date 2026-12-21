@@ -465,6 +465,14 @@ export async function refresh(req: Request, res: Response) {
                 });
 
                 return true;
+            },
+            {
+                // Prisma's default interactive transaction timeout is 5 seconds.
+                // Neon/Render latency can exceed that even for this two-write
+                // atomic token rotation. Keep the transaction short, but allow
+                // realistic production network/connection-pool latency.
+                maxWait: 10_000,
+                timeout: 15_000,
             }
         );
 
