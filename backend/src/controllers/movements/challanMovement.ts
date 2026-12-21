@@ -1,3 +1,4 @@
+import { createHash } from "crypto";
 import type { Request, Response } from "express";
 import prisma from "../../database/prismaClient/prisma";
 import { getRedisCached } from "../../utils/redisReadCache";
@@ -12,31 +13,31 @@ const MAX_FILTER_VALUES = 200;
 const FILTER_KEYS = ["challanNo", "jobNo", "composition", "color", "fromFactory", "toFactory"] as const;
 type FilterKey = typeof FILTER_KEYS[number];
 
-// Delivery types that belong to each order type / "others" type (same rules as before)
+const OTHERS_TYPES: Record<string, string> = {
+    "compacting": "Received From Compacting",
+    "reprocess": "Received From Reprocess",
+    "heat-set": "Received From HEAT Set",
+    "trumble": "Received From Trumble",
+};
+
+const ORDER_DELIVERY_TYPES: Record<string, string[]> = {
+    knittingOrder: ["Yarn Delivery", "Yarn Return", "Grey Received", "Grey Fabric Received", "Finish Received"],
+    dyeingOrder: ["Grey Delivery", "Grey Return", "Grey Received", "Finish Received"],
+    aopOrder: ["Sent For Aop", "Received From Aop", "AOP Finish Fabric Rcvd", "Return From Aop"],
+    yarnDyeingOrder: [
+        "Yarn Delivery For Yarn Dye",
+        "Yarn Return From Yarn Dye",
+        "Yarn Received From Yarn Dye",
+        "Finish Received",
+        "Finish Return",
+    ],
+};
+
+// Delivery types that belong to each order type / "others" type
 const getDeliveryTypes = (orderType: string, noOrderType?: string): string[] => {
-    const deliveryTypes: string[] = [];
-    if (noOrderType === "compacting") {
-        deliveryTypes.push("Received From Compacting");
-    } else if (noOrderType === "reprocess") {
-        deliveryTypes.push("Received From Reprocess");
-    } else if (noOrderType === "heat-set") {
-        deliveryTypes.push("Received From HEAT Set");
-    } else if (noOrderType === "trumble") {
-        deliveryTypes.push("Received From Trumble");
-    } else if (orderType === "knittingOrder") {
-        deliveryTypes.push("Yarn Delivery", "Yarn Return", "Grey Received", "Grey Fabric Received", "Finish Received");
-    } else if (orderType === "dyeingOrder") {
-        deliveryTypes.push("Grey Delivery", "Grey Return", "Grey Received", "Finish Received");
-    } else if (orderType === "aopOrder") {
-        deliveryTypes.push("Sent For Aop", "Received From Aop", "AOP Finish Fabric Rcvd", "Return From Aop");
-    } else if (orderType === "yarnDyeingOrder") {
-        deliveryTypes.push("Yarn Delivery For Yarn Dye",
-            "Yarn Return From Yarn Dye",
-            "Yarn Received From Yarn Dye",
-            "Finish Received",
-            "Finish Return")
-    }
-    return deliveryTypes;
+    const other = noOrderType ? OTHERS_TYPES[noOrderType] : undefined;
+    if (other) return [other];
+    return ORDER_DELIVERY_TYPES[orderType] ?? [];
 };
 
 // ?filters={"jobNo":["A1"],"toFactory":["X"]}  ->  whitelisted, size-limited object
@@ -65,20 +66,23 @@ const parseMonthRanges = (raw?: string) => {
     return raw
         .split(",")
         .map((m) => m.trim())
-        .filter((m) => /^\d{4}-\d{2}$/.test(m))
+        .filter((m) => /^\d{4}-(0[1-9]|1[0-2])$/.test(m))
         .slice(0, 60)
         .map((m) => {
             const [y, mo] = m.split("-").map(Number);
             return {
                 gte: new Date(Date.UTC(y!, mo! - 1, 1)),
-                lt: new Date(Date.UTC(y!, mo, 1)),
+                lt: new Date(Date.UTC(y!, mo!, 1)),
             };
         });
 };
 
+// Short, fixed-length cache keys even with long filter lists
+const makeKey = (prefix: string, parts: unknown) =>
+    `${prefix}:${createHash("sha1").update(JSON.stringify(parts)).digest("hex")}`;
+
 export const challanMovement = async (req: Request, res: Response) => {
     const { orderType, noOrderType, deliveryStatus } = req.params as { orderType: string, noOrderType: string, deliveryStatus: string };
-    console.log(deliveryStatus);
     const { limit: limitRaw, cursor: cursorRaw, filters: filtersRaw, challanMonths } = req.query as {
         limit?: string;
         cursor?: string;
@@ -90,34 +94,30 @@ export const challanMovement = async (req: Request, res: Response) => {
         return res.status(400).send({ msg: "No order type found", type: "error" });
     }
 
-    // Callers that do not send ?limit (other pages using this endpoint) keep the old behaviour.
+    const deliveryTypes = getDeliveryTypes(orderType, noOrderType);
+    if (deliveryTypes.length === 0) {
+        return res.status(400).send({ msg: "Invalid order type", type: "error" });
+    }
+
+    // Callers that do not send ?limit keep the old behaviour.
     const paged = limitRaw !== undefined;
     const limit = Math.min(Math.max(parseInt(limitRaw ?? "", 10) || 25, 1), MAX_PAGE_SIZE);
 
-    // Composition id can be Int or String in your schema.
-    // Numeric-looking cursors are converted to Number; adjust if your id is a numeric string.
+    // Numeric-looking cursors are converted to Number
     const cursorId = cursorRaw ? (/^\d+$/.test(cursorRaw) ? Number(cursorRaw) : cursorRaw) : null;
 
+    // "Others" movements are not tied to a priced work order
+    const isOthersType = noOrderType in OTHERS_TYPES;
 
-    // Others/no-order-type movements (compacting, reprocess, heat-set,
-    // trumble) aren't tied to a priced work order, so unitePrice is
-    // treated as optional/not fetched for these — see isOthersType below.
-    const isOthersType = ["compacting", "reprocess", "heat-set", "trumble"].includes(noOrderType);
-    const deliveryTypes = getDeliveryTypes(orderType, noOrderType);
-
-    // ----- server-side filters (nothing is filtered in the browser any more) -----
     const filters = parseFilters(filtersRaw);
     const monthRanges = parseMonthRanges(challanMonths);
 
     const deliveryWhere: any = { deliveryType: { in: deliveryTypes } };
-
-    const isYarnDyeType = orderType === "yarnDyeingOrder"
-
-    if (deliveryStatus === "inTransit") { deliveryWhere.deliveryStatus = "inTransit"; }
+    if (deliveryStatus === "inTransit") deliveryWhere.deliveryStatus = "inTransit";
     if (filters.toFactory) deliveryWhere.toFactory = { in: filters.toFactory };
     if (filters.fromFactory) deliveryWhere.fromFactory = { in: filters.fromFactory };
     if (filters.challanNo) {
-        const nums = filters.challanNo.map(Number).filter((n) => Number.isFinite(n));
+        const nums = filters.challanNo.map(Number).filter((n) => Number.isInteger(n));
         deliveryWhere.challanNo = { in: nums.length > 0 ? nums : [-1] };
     }
     if (monthRanges.length > 0) {
@@ -125,7 +125,7 @@ export const challanMovement = async (req: Request, res: Response) => {
     }
 
     const where: any = {
-        orderType: orderType,
+        orderType,
         deliveries: { some: deliveryWhere },
     };
     if (filters.jobNo) where.workOrder = { jobNo: { in: filters.jobNo } };
@@ -133,43 +133,49 @@ export const challanMovement = async (req: Request, res: Response) => {
     if (filters.color) where.color = { in: filters.color };
 
     try {
-        const cacheKey = `challan-movement:${JSON.stringify({
-            orderType, noOrderType, deliveryStatus, limit: paged ? limit : LEGACY_TAKE,
-            cursor: cursorId, filters: filtersRaw ?? "", challanMonths: challanMonths ?? "",
-        })}`;
-        const compositions = await getRedisCached(cacheKey, () => prisma.composition.findMany({
-            where,
-            // Stable, unique ordering is REQUIRED for cursor paging (newest first).
-            orderBy: { id: "desc" },
-            ...(paged
-                ? {
-                    take: limit + 1,
-                    ...(cursorId !== null && { cursor: { id: cursorId as any }, skip: 1 }),
-                }
-                : { take: LEGACY_TAKE }),
-            select: {
-                composition: true,
-                ...(!isOthersType && { unitePrice: true }),
-                id: true,
-                workOrderQty: true,
-                color: true,
-                yarnCount: true,
-                lotNo: true,
-                piId: true,
-                yarnComposition: true,
-                yarnColors: { select: { color: true } },
-                workOrder: { select: { jobNo: true, factoryName: true } },
-                deliveries: {
-                    where: deliveryWhere,
-                    orderBy: { createdAt: "desc" },
-                    select: {
-                        deliveryQty: true, deliveryDate: true, deliveryType: true,
-                        id: true, challanNo: true, toFactory: true, fromFactory: true,
-                        deliveryStatus: true,
+        const scope = { orderType, noOrderType, deliveryStatus, filters, monthRanges };
+        const ttl = deliveryStatus === "inTransit" ? 5 : 8;
+        const take = paged ? limit + 1 : LEGACY_TAKE;
+
+        const pagePromise = getRedisCached(
+            makeKey("challan-movement", { ...scope, take, cursorId }),
+            () => prisma.composition.findMany({
+                // "id < cursor" still works if the cursor row has been deleted
+                where: paged && cursorId !== null ? { ...where, id: { lt: cursorId } } : where,
+                orderBy: { id: "desc" },
+                take,
+                select: {
+                    composition: true,
+                    ...(!isOthersType && { unitePrice: true }),
+                    id: true,
+                    workOrderQty: true,
+                    color: true,
+                    yarnCount: true,
+                    lotNo: true,
+                    piId: true,
+                    yarnComposition: true,
+                    yarnColors: { select: { color: true } },
+                    workOrder: { select: { jobNo: true, factoryName: true } },
+                    deliveries: {
+                        where: deliveryWhere,
+                        orderBy: { createdAt: "desc" },
+                        select: {
+                            deliveryQty: true, deliveryDate: true, deliveryType: true,
+                            id: true, challanNo: true, toFactory: true, fromFactory: true,
+                            deliveryStatus: true,
+                        },
                     },
                 },
-            },
-        }), deliveryStatus === "inTransit" ? 5 : 8);
+            }),
+            ttl,
+        );
+
+        // Total is only needed once, with the first page (used by the progress bar)
+        const totalPromise = paged && cursorId === null
+            ? getRedisCached(makeKey("challan-movement-count", scope), () => prisma.composition.count({ where }), ttl)
+            : Promise.resolve(undefined);
+
+        const [compositions, total] = await Promise.all([pagePromise, totalPromise]);
 
         const hasMore = paged && compositions.length > limit;
         const data = hasMore ? compositions.slice(0, limit) : compositions;
@@ -181,6 +187,7 @@ export const challanMovement = async (req: Request, res: Response) => {
             data,
             nextCursor,
             hasMore,
+            total,
         });
     } catch (err) {
         console.error("challanMovement failed:", err);
@@ -189,8 +196,6 @@ export const challanMovement = async (req: Request, res: Response) => {
 };
 
 // GET /challan-filter-options/:orderType?field=toFactory&q=sal
-// Returns up to OPTION_LIMIT distinct values for one column (used by the column filter dropdowns),
-// so the browser never needs the whole data set to build a filter list.
 export const challanFilterOptions = async (req: Request, res: Response) => {
     const { orderType } = req.params as { orderType: string };
     const { field, q, noOrderType } = req.query as { field?: string; q?: string; noOrderType?: string };
@@ -200,11 +205,11 @@ export const challanFilterOptions = async (req: Request, res: Response) => {
     }
 
     const key = field as FilterKey;
-    const term = (q ?? "").trim().slice(0, 100);
+    const term = String(q ?? "").trim().slice(0, 100);
     const deliveryTypes = getDeliveryTypes(orderType, noOrderType);
     const hasDeliveries = { some: { deliveryType: { in: deliveryTypes } } };
 
-    try {
+    const loadValues = async (): Promise<string[]> => {
         let values: unknown[] = [];
 
         if (key === "jobNo") {
@@ -233,12 +238,13 @@ export const challanFilterOptions = async (req: Request, res: Response) => {
             });
             values = rows.map((r) => r[key]);
         } else if (key === "challanNo") {
-            // Int column: no partial matching, a typed number is matched exactly
-            const numeric = term !== "" && Number.isFinite(Number(term));
+            // Int column: only a whole number can match
+            const numeric = Number(term);
+            if (term && !Number.isInteger(numeric)) return [];
             const rows: any[] = await prisma.deliveries.findMany({
                 where: {
                     deliveryType: { in: deliveryTypes },
-                    ...(numeric && { challanNo: Number(term) }),
+                    ...(term && { challanNo: numeric }),
                 } as any,
                 distinct: ["challanNo"] as any,
                 orderBy: { challanNo: "desc" },
@@ -261,10 +267,17 @@ export const challanFilterOptions = async (req: Request, res: Response) => {
             values = rows.map((r) => r[key]);
         }
 
-        const unique = [...new Set(values.filter((v) => v !== null && v !== undefined && v !== "").map(String))]
+        return [...new Set(values.filter((v) => v !== null && v !== undefined && v !== "").map(String))]
             .slice(0, OPTION_LIMIT);
+    };
 
-        return res.status(200).send({ type: "success", data: unique });
+    try {
+        const data = await getRedisCached(
+            makeKey("challan-options", { orderType, noOrderType, key, term }),
+            loadValues,
+            30,
+        );
+        return res.status(200).send({ type: "success", data });
     } catch (err) {
         console.error("challanFilterOptions failed:", err);
         return res.status(500).send({ msg: "Internal server error", type: "error" });
@@ -272,121 +285,89 @@ export const challanFilterOptions = async (req: Request, res: Response) => {
 };
 
 export const challanMovementByChallanNo = async (req: Request, res: Response) => {
-    const { challanNo, deliveryType, orderType, jobNo } = req.params as { challanNo: string, jobNo: string, deliveryType: string, orderType: string };
+    const { challanNo, orderType, jobNo } = req.params as { challanNo: string, jobNo: string, deliveryType: string, orderType: string };
+    const challan = Number(challanNo);
 
-    if (!challanNo || !orderType) {
-        return res.status(400).send({ msg: "Missing required parameters", type: "error" });
+    if (!challanNo || !orderType || !Number.isInteger(challan)) {
+        return res.status(400).send({ msg: "Missing or invalid parameters", type: "error" });
     }
 
     try {
-
-        const findComps = await prisma.composition.findMany(
-            {
-                where: {
-                    orderType: orderType, workOrder: {
-                        jobNo: jobNo,
-                    }
+        const comps = await prisma.composition.findMany({
+            where: {
+                orderType,
+                workOrder: { jobNo },
+                // let the database skip compositions without this challan
+                deliveries: { some: { challanNo: challan } },
+            },
+            select: {
+                composition: true,
+                lotNo: true,
+                piId: true,
+                yarnComposition: true,
+                yarnCount: true,
+                machineDia: true,
+                unitePrice: true,
+                deliveries: {
+                    where: { challanNo: challan },
+                    orderBy: { id: "desc" },
+                    select: {
+                        id: true,
+                        deliveryQty: true,
+                        deliveryType: true,
+                        challanNo: true,
+                        createdAt: true,
+                        deliveryDate: true,
+                        deliveryMonth: true,
+                        toFactory: true,
+                        fromFactory: true,
+                    },
                 },
-                select: {
-                    composition: true,
-                    lotNo: true,
-                    piId: true,
-                    yarnComposition: true,
-                    yarnCount: true,
-                    machineDia: true,
-                    unitePrice: true,
+            },
+        });
 
-                    deliveries: {
-                        where: { challanNo: Number(challanNo) },
-                        orderBy: { id: "desc" },
-                        select: {
-                            id: true,
-                            deliveryQty: true,
-                            deliveryType: true,
-                            challanNo: true,
-                            createdAt: true,
-                            deliveryDate: true,
-                            deliveryMonth: true,
-                            toFactory: true,
-                            fromFactory: true,
-                        }
-                    }
-                }
-            }
-        )
-
-        if (!findComps || findComps.length === 0) {
+        if (comps.length === 0) {
             return res.status(404).send({ msg: "No deliveries found for the given challan number", type: "error" });
         }
 
-        const filteredComps = findComps.filter((comp) => comp.deliveries.length > 0);
-
-        if (filteredComps.length === 0) {
-            return res.status(404).send({ msg: "No deliveries found for the given challan number", type: "error" });
-        }
-
-        return res.status(200).send({ data: filteredComps });
+        return res.status(200).send({ data: comps });
     } catch (err) {
-        console.error(err);
+        console.error("challanMovementByChallanNo failed:", err);
         return res.status(500).send({ msg: "Internal server error", type: "error" });
     }
+};
 
-}
+const MONTH_ORDER = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+];
 
-export const deliveryMonth = async (req: Request, res: Response) => {
+export const deliveryMonth = async (_req: Request, res: Response) => {
     try {
-        const getMonths = await prisma.deliveries.findMany({
-            select: {
-                deliveryMonth: true
-            }
-        });
+        // groupBy runs in the database, so only one row per month comes back
+        const rows = await getRedisCached("delivery-months", () => prisma.deliveries.groupBy({
+            by: ["deliveryMonth"],
+        }), 60);
 
-        if (getMonths.length === 0) {
-            return res.status(404).send({
-                message: "No months found",
-                type: "error"
-            });
+        if (rows.length === 0) {
+            return res.status(404).send({ message: "No months found", type: "error" });
         }
 
-        const monthOrder = [
-            "January",
-            "February",
-            "March",
-            "April",
-            "May",
-            "June",
-            "July",
-            "August",
-            "September",
-            "October",
-            "November",
-            "December"
-        ];
-
-        const uniqueMonths = [
+        const months = [
             ...new Set(
-                getMonths
-                    .map(({ deliveryMonth }) => deliveryMonth)
-                    .filter(month => month !== "N/A")
-                    .map(month => month.split(" ")[0])
-            )
-        ].sort(
-            (a: any, b: any) => monthOrder.indexOf(a) - monthOrder.indexOf(b)
-        );
+                rows
+                    .map((r) => r.deliveryMonth)
+                    .filter((m) => m && m !== "N/A")
+                    .map((m) => m!.split(" ")[0]!),
+            ),
+        ].sort((a, b) => MONTH_ORDER.indexOf(a) - MONTH_ORDER.indexOf(b));
 
         return res.status(200).send({
-            data: uniqueMonths.map(deliveryMonth => ({
-                deliveryMonth
-            })),
-            type: "success"
+            data: months.map((deliveryMonth) => ({ deliveryMonth })),
+            type: "success",
         });
-
     } catch (error) {
         console.error("Error fetching delivery months:", error);
-
-        return res.status(500).send({
-            message: "Failed to fetch delivery months",
-            type: "error"
-        });
+        return res.status(500).send({ message: "Failed to fetch delivery months", type: "error" });
     }
 };
