@@ -58,6 +58,7 @@ import { getStyles } from "../controllers/style-costing/getStyles";
 import { savedPettyCash } from "../controllers/pettyCash/getSavedPettyCash";
 import { getMonthlyExpenses } from "../controllers/monthly.expenses/get.expenses";
 import { getSavedRecords } from "../controllers/nedlesRecord/savedRecords";
+import { getProfitLoss } from "../controllers/profit.loss/profit.loss";
 // import { getLotsAndYarnCounts } from "../controllers/yarns/get.lots.for.work.order";
 
 const getRouters = express.Router();
@@ -352,5 +353,5 @@ getRouters.get("/get-monthly-expenses", getMonthlyExpenses)
 
 getRouters.get("/get-saved-records", getSavedRecords)
 
-
+getRouters.get("/profit-loss", authenticate, getProfitLoss);
 export default getRouters;

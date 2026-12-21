@@ -13,6 +13,7 @@ import { editStyleRequirement } from "../controllers/newStyleRequirements/editSt
 import { userActiveInActive } from "../controllers/users/allUser";
 import { approveDebitNote } from "../controllers/debit-note/debitNotes";
 import { verifyChallanQty } from "../controllers/movements/verify.challan.qty";
+import { saveProfitLoss } from "../controllers/profit.loss/profit.loss";
 
 const updateRouters = express.Router();
 
@@ -59,5 +60,7 @@ updateRouters.patch(
    "/revise-work-order/:orderType/:workOrderId", authenticate,
     reviseWorkOrderData
 )
+
+updateRouters.put("/profit-loss", authenticate, saveProfitLoss);
 
 export default updateRouters;
