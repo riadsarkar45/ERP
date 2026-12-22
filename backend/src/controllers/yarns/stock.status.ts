@@ -21,7 +21,6 @@ const WORK_ORDER_TYPES = {
   YARN_DYEING: "yarnDyeingOrder",
 } as const;
 
-const OPENING_CHALLAN_NO = 0;
 const ASSIGNED_STATUS = "ASSIGNED";
 
 // --------------------------------------------------
@@ -55,7 +54,7 @@ const num = (value: unknown): number => {
 };
 
 // normalize() returns UPPERCASE text, so comparisons must use these normalized
-// copies of the constants (comparing with the mixed-case constants never matched).
+// copies of the constants.
 const N_MOVEMENT = {
   IN: normalize(MOVEMENT_TYPES.IN),
   OUT: normalize(MOVEMENT_TYPES.OUT),
@@ -99,6 +98,7 @@ type PiMetadata = {
   piNo: string;
   lcNo: string;
   supplierName: string;
+  items: { yarnCount: string; composition: string }[];
 };
 
 type AssignmentLine = {
@@ -124,6 +124,14 @@ const getStockStartDate = async (): Promise<Date> => {
   return new Date("2026-12-11T09:30:00.000Z");
 };
 
+// End of today's date in Bangladesh, so a delivery dated today is always
+// counted, whatever time was saved with it.
+const getStockAsOfDate = (): Date => {
+  const date = new Date(Date.now() + 6 * 60 * 60 * 1000);
+  date.setUTCHours(23, 59, 59, 999);
+  return date;
+};
+
 // --------------------------------------------------
 // HELPER: Assigned yarn (single source of truth for BOTH endpoints).
 // Uses the same rules as the lots / work order controller:
@@ -131,8 +139,7 @@ const getStockStartDate = async (): Promise<Date> => {
 //  2. Cancelled work orders and compositions that are not ASSIGNED are ignored.
 //  3. Per job + style row, the EARLIEST knitting / yarn dyeing order decides the
 //     base type. Base type lines always count; a line of the other type counts
-//     only when its lot + yarn count is NOT already in the base order (it
-//     reuses the base order's qty).
+//     only when its lot + yarn count is NOT already in the base order.
 //  4. A composition counts once: yarn color qty when colors carry qty,
 //     otherwise workOrderQty (never both).
 // --------------------------------------------------
@@ -252,8 +259,7 @@ export const stockStatus = async (req: Request, res: Response) => {
   try {
     const stockStartDate = await getStockStartDate();
     // Only deliveries whose deliveryDate has arrived can affect physical stock.
-    // Future-dated deliveries are scheduled movements, not stock deductions.
-    const stockAsOfDate = new Date();
+    const stockAsOfDate = getStockAsOfDate();
     const deliveryDateRange = {
       ...(stockStartDate ? { gte: stockStartDate } : {}),
       lte: stockAsOfDate,
@@ -261,28 +267,26 @@ export const stockStatus = async (req: Request, res: Response) => {
 
     const [assignment, assignedCompDeliveries, spinningGroups, deliveryGroups] = await Promise.all([
       computeAssignments(),
-      getRedisCached("yarn-stock:summary:assigned-deliveries", () => prisma.composition.findMany({
+      prisma.composition.findMany({
         where: { status: ASSIGNED_STATUS, workOrder: { isCancelled: false } },
         select: {
           deliveries: {
-            // Assigned qty is deducted only by yarn that has actually been delivered
             where: { deliveryDate: deliveryDateRange },
             select: { deliveryQty: true, deliveryType: true },
           },
         },
-      }), 5),
-      // Grouped without a type filter and matched in JS so type casing can never hide rows
+      }),
       getRedisCached("yarn-stock:summary:spinning-groups", () => prisma.spinningYarnMovement.groupBy({
         by: ["movementType"],
         where: { movementDate: { gte: stockStartDate } },
         _sum: { movementQty: true },
         _count: { _all: true },
       }), 5),
-      getRedisCached("yarn-stock:summary:delivery-groups", () => prisma.deliveries.groupBy({
+      prisma.deliveries.groupBy({
         by: ["deliveryType"],
         where: { deliveryDate: deliveryDateRange },
         _sum: { deliveryQty: true },
-      }), 5),
+      }),
     ]);
 
     // 1. Assigned Qty (same rules as the table)
@@ -298,7 +302,7 @@ export const stockStatus = async (req: Request, res: Response) => {
       }
     }
 
-    // Assigned qty is deducted only by what has actually been delivered (never below 0)
+    // Not yet delivered (never below 0)
     const remainingAssignedQty = Math.max(assignedQty - deliveredAgainstAssignment, 0);
 
     // 2. Spinning Movement
@@ -334,7 +338,7 @@ export const stockStatus = async (req: Request, res: Response) => {
       success: true,
       data: {
         assignedStock: {
-          totalQty: round2(remainingAssignedQty), // remaining = assigned - delivered
+          totalQty: round2(remainingAssignedQty), // card: assigned - delivered
           totalAssignedQty: round2(assignedQty), // original assigned qty
           deliveredQty: round2(deliveredAgainstAssignment),
           totalCount: assignment.countedCompositions,
@@ -379,19 +383,16 @@ export const stockStatus = async (req: Request, res: Response) => {
 // Every spinning movement and every yarn delivery is included, so the sum of
 // calculatedPhysicalBalance equals the "Total Physical Stock" card.
 // Records whose PI / lot / yarn count could not be resolved are NOT dropped:
-// they appear as rows flagged `unresolved: true` (and their delivery ids are
-// listed in ambiguousDeliveryIds).
+// they appear as rows flagged `unresolved: true`.
 //
-// assignQty in each row is the REMAINING assigned qty: assigned minus what has
-// actually been delivered (lot level, never below 0). The original assigned
-// qty is returned as totalAssignedQty.
+// assignQty in each row is the work order qty. Deliveries do not reduce it.
 // --------------------------------------------------
 
 export const yarnStockTable = async (req: Request, res: Response) => {
   try {
     const stockStartDate = await getStockStartDate();
     // Match the summary endpoint: future-dated deliveries are not deducted yet.
-    const stockAsOfDate = new Date();
+    const stockAsOfDate = getStockAsOfDate();
     const deliveryDateRange = {
       ...(stockStartDate ? { gte: stockStartDate } : {}),
       lte: stockAsOfDate,
@@ -418,7 +419,7 @@ export const yarnStockTable = async (req: Request, res: Response) => {
         orderBy: { movementDate: "asc" },
       }), 5),
       computeAssignments(),
-      getRedisCached("yarn-stock:table:deliveries", () => prisma.deliveries.findMany({
+      prisma.deliveries.findMany({
         where: {
           deliveryDate: deliveryDateRange,
           OR: [
@@ -430,6 +431,7 @@ export const yarnStockTable = async (req: Request, res: Response) => {
         },
         select: {
           id: true,
+          yarnId: true,
           piId: true,
           lotNo: true,
           yarnCount: true,
@@ -446,17 +448,36 @@ export const yarnStockTable = async (req: Request, res: Response) => {
             },
           },
         },
-      }), 5),
+      }),
     ]);
 
-    // Redis JSON serialization turns Date values into ISO strings. Restore Date
-    // instances before the existing stock-row date calculations use toISOString().
+    // Redis JSON serialization turns Date values into ISO strings.
     for (const movement of movements) {
       (movement as any).movementDate = new Date((movement as any).movementDate);
     }
     for (const delivery of deliveries) {
       (delivery as any).deliveryDate = new Date((delivery as any).deliveryDate);
     }
+
+    // --------------------------------------------------
+    // YARN DYE: lot / PI / count live on the yarn color booking
+    // (deliveries.yarnId = YarnColorBooking.id)
+    // --------------------------------------------------
+
+    const isYarnDye = (deliveryType: string): boolean => {
+      const type = normalize(deliveryType);
+      return type === N_DELIVERY.YARN_DELIVERY_FOR_YD || type === N_DELIVERY.YARN_RETURN_FROM_YD;
+    };
+
+    const ydYarnIds = deliveries.filter((d) => isYarnDye(d.deliveryType)).map((d) => d.yarnId);
+
+    const colorBookings = ydYarnIds.length
+      ? await prisma.yarnColorBooking.findMany({
+          where: { id: { in: ydYarnIds } },
+          select: { id: true, lotNo: true, piId: true, yarnCount: true },
+        })
+      : [];
+    const bookingById = new Map(colorBookings.map((b) => [b.id, b]));
 
     // Yarn count of a spinning movement: its own value, else the PO item's count
     const movementCount = (m: (typeof movements)[number]): string =>
@@ -525,11 +546,12 @@ export const yarnStockTable = async (req: Request, res: Response) => {
 
     const resolvedDeliveries = deliveries.map((delivery) => {
       const comp = delivery.composition;
+      const booking = isYarnDye(delivery.deliveryType) ? bookingById.get(delivery.yarnId) : undefined;
 
-      // 1. Direct fields from Delivery
-      let piNo = clean(delivery.piId);
-      let lotNo = clean(delivery.lotNo);
-      let yarnCount = clean(delivery.yarnCount);
+      // 1. Yarn color booking (yarn dye), then the delivery's own fields
+      let piNo = clean(booking?.piId) || clean(delivery.piId);
+      let lotNo = clean(booking?.lotNo) || clean(delivery.lotNo);
+      let yarnCount = clean(booking?.yarnCount) || clean(delivery.yarnCount);
       const batchNo = clean(delivery.batchNo);
 
       // 2. Fallback to Composition
@@ -563,7 +585,6 @@ export const yarnStockTable = async (req: Request, res: Response) => {
     });
 
     // Deliveries whose PI / lot / count could not be fully resolved.
-    // They are still counted (as flagged rows) so totals match the cards.
     const ambiguousIds = resolvedDeliveries
       .filter((item) => !item.piNo || !item.lotNo || !item.yarnCount)
       .map((item) => item.delivery.id);
@@ -585,15 +606,22 @@ export const yarnStockTable = async (req: Request, res: Response) => {
     });
 
     const piMasters = piNumbers.size
-      ? await getRedisCached("yarn-stock:table:pi-metadata:"+Array.from(piNumbers).sort().join("|"), () => prisma.yarnPoModel.findMany({
+      ? await getRedisCached("yarn-stock:table:pi-metadata:v2:"+Array.from(piNumbers).sort().join("|"), () => prisma.yarnPoModel.findMany({
           where: { piNo: { in: Array.from(piNumbers) } },
-          select: { piNo: true, lcNo: true, supplierName: true },
+          select: {
+            piNo: true,
+            lcNo: true,
+            supplierName: true,
+            items: { select: { yarnCount: true, composition: true } },
+          },
         }), 5)
       : [];
 
     const piMetadata = new Map<string, PiMetadata>();
     piMasters.forEach((pi) => {
+      const previousItems = piMetadata.get(normalize(pi.piNo))?.items ?? [];
       piMetadata.set(normalize(pi.piNo), {
+        items: [...previousItems, ...pi.items],
         piNo: pi.piNo,
         lcNo: clean(pi.lcNo),
         supplierName: clean(pi.supplierName),
@@ -641,7 +669,7 @@ export const yarnStockTable = async (req: Request, res: Response) => {
       if (!row.date || formatted < row.date) row.date = formatted;
     };
 
-    // 1. Spinning Movements (all of them; a movement without a lot is kept as a flagged row)
+    // 1. Spinning Movements
     for (const m of movements) {
       const row = getRow(clean(m.yarnPoItems?.yarnPo?.piNo), clean(m.lotNo), movementCount(m));
 
@@ -653,13 +681,13 @@ export const yarnStockTable = async (req: Request, res: Response) => {
       if (!row.composition) row.composition = clean(m.yarnPoItems?.composition);
     }
 
-    // 2. Assignments (knitting / yarn dyeing rules from computeAssignments)
+    // 2. Assignments
     for (const a of assignedByKey.values()) {
       const row = getRow(a.piNo, a.lotNo, a.yarnCount);
       row.assignQty += a.qty;
     }
 
-    // 3. Deliveries (all of them)
+    // 3. Deliveries
     for (const item of resolvedDeliveries) {
       const { delivery, lotNo, piNo, yarnCount, batchNo } = item;
       const type = normalize(delivery.deliveryType);
@@ -680,8 +708,20 @@ export const yarnStockTable = async (req: Request, res: Response) => {
       updateDate(row, delivery.deliveryDate);
     }
 
+    // Rows without a spinning receipt have no composition yet: take it from the
+    // yarn PO of the same PI (same yarn count, or the only composition on the PI).
+    for (const row of rows.values()) {
+      if (row.composition) continue;
+      const items = piMetadata.get(normalize(row.piNo))?.items ?? [];
+      const sameCount = items.filter((i) => normalize(i.yarnCount) === normalize(row.yarnCount));
+      const names = [
+        ...new Set((sameCount.length ? sameCount : items).map((i) => clean(i.composition)).filter(Boolean)),
+      ];
+      if (names.length === 1) row.composition = names[0]!;
+    }
+
     // --------------------------------------------------
-    // LOT-LEVEL TOTALS (assign balance / remaining assign are per lot, not per batch row)
+    // LOT-LEVEL TOTALS
     // --------------------------------------------------
 
     const lotTotals = new Map<
@@ -729,15 +769,13 @@ export const yarnStockTable = async (req: Request, res: Response) => {
         const totals = lotTotals.get(makeKey(row.piNo, row.lot, row.yarnCount));
         const isBaseRow = row.batchNo === "";
 
-        // Original assigned qty (this row)
         const totalAssignedQty = round2(row.assignQty);
 
-        // Assigned qty is deducted only by delivered yarn (lot level, never below 0)
+        // Not yet delivered (lot level, never below 0)
         const remainingAssignQty =
           isBaseRow && totals ? round2(Math.max(totals.assignQty - totals.delivered, 0)) : 0;
 
-        // Assign balance formula is unchanged: delivered yarn already reduces
-        // physical stock, so deducting it again here would double-count it.
+        // Delivered yarn already reduces physical stock, so it is not deducted here.
         const assignBalance =
           isBaseRow && totals
             ? round2(
@@ -754,7 +792,8 @@ export const yarnStockTable = async (req: Request, res: Response) => {
           ...row,
           received,
           returnSpinning,
-          assignQty: remainingAssignQty, // remaining after deliveries
+          assignQty: isBaseRow && totals ? round2(totals.assignQty) : 0, // work order qty
+          remainingAssignQty, // assigned - delivered
           totalAssignedQty, // original assigned qty
           openingStock: 0,
           assignBalance,
@@ -764,7 +803,6 @@ export const yarnStockTable = async (req: Request, res: Response) => {
           returnFromYd,
           calculatedPhysicalBalance,
           noSpinningRecord: received === 0 && returnSpinning === 0,
-          // true when PI, lot or yarn count is missing for this row
           unresolved: !row.piNo || !row.lot || !row.yarnCount,
         };
       })
@@ -782,9 +820,7 @@ export const yarnStockTable = async (req: Request, res: Response) => {
       total: data.length,
       data,
       lotPhysicalBalances: [],
-      // Deliveries whose PI / lot / count could not be resolved (shown as unresolved rows)
       ambiguousDeliveryIds: ambiguousIds.length > 0 ? ambiguousIds : undefined,
-      // Should equal the "Total Physical Stock" card
       summary: {
         totalPhysicalBalance: round2(totalPhysical),
         unresolvedRows: data.filter((r) => r.unresolved).length,
