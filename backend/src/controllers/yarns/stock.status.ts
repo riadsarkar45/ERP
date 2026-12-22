@@ -111,6 +111,7 @@ type AssignmentLine = {
 type AssignmentResult = {
   lines: AssignmentLine[];
   countedCompositions: number;
+  compositionIds: number[];
 };
 
 // --------------------------------------------------
@@ -245,11 +246,15 @@ const computeAssignmentsUncached = async (): Promise<AssignmentResult> => {
     }
   }
 
-  return { lines, countedCompositions: counted.size };
+  return {
+    lines,
+    countedCompositions: counted.size,
+    compositionIds: Array.from(counted),
+  };
 };
 
 const computeAssignments = (): Promise<AssignmentResult> =>
-  getRedisCached("yarn-stock:assignments", computeAssignmentsUncached, 5);
+  getRedisCached("yarn-stock:assignments:v2", computeAssignmentsUncached, 5);
 
 // --------------------------------------------------
 // ENDPOINT: Stock Status Summary
@@ -265,17 +270,8 @@ export const stockStatus = async (req: Request, res: Response) => {
       lte: stockAsOfDate,
     };
 
-    const [assignment, assignedCompDeliveries, spinningGroups, deliveryGroups] = await Promise.all([
+    const [assignment, spinningGroups, deliveryGroups] = await Promise.all([
       computeAssignments(),
-      prisma.composition.findMany({
-        where: { status: ASSIGNED_STATUS, workOrder: { isCancelled: false } },
-        select: {
-          deliveries: {
-            where: { deliveryDate: deliveryDateRange },
-            select: { deliveryQty: true, deliveryType: true },
-          },
-        },
-      }),
       getRedisCached("yarn-stock:summary:spinning-groups", () => prisma.spinningYarnMovement.groupBy({
         by: ["movementType"],
         where: { movementDate: { gte: stockStartDate } },
@@ -288,6 +284,22 @@ export const stockStatus = async (req: Request, res: Response) => {
         _sum: { deliveryQty: true },
       }),
     ]);
+
+    // Reconcile deliveries only against compositions whose ASSIGNED quantities
+    // actually survived the shared assignment/deduplication calculation.
+    // Counting every ASSIGNED composition here incorrectly included AOP/dyeing
+    // and duplicate/non-owning compositions that do not contribute assignQty.
+    const assignedCompDeliveries = assignment.compositionIds.length
+      ? await prisma.composition.findMany({
+          where: { id: { in: assignment.compositionIds } },
+          select: {
+            deliveries: {
+              where: { deliveryDate: deliveryDateRange },
+              select: { deliveryQty: true, deliveryType: true },
+            },
+          },
+        })
+      : [];
 
     // 1. Assigned Qty (same rules as the table)
     const assignedQty = assignment.lines.reduce((sum, l) => sum + l.qty, 0);
