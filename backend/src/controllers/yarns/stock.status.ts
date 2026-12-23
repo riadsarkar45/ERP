@@ -111,17 +111,18 @@ type AssignmentLine = {
 type AssignmentResult = {
   lines: AssignmentLine[];
   countedCompositions: number;
+  recentQty: number; // qty from work orders created since the stock start
 };
 
 // --------------------------------------------------
 // HELPER: Get Stock Start Date
 // --------------------------------------------------
 
-// Fixed baseline: 11 December 2026, 3:30 PM Bangladesh time (UTC+6).
-// 3:30 PM Asia/Dhaka is 09:30 UTC. All stock movement and delivery
+// Fixed baseline: 11 December 2026, 9:30 AM Bangladesh time (UTC+6).
+// 9:30 AM Asia/Dhaka is 03:30 UTC. All stock movement and delivery
 // queries use this exact timestamp as their inclusive lower boundary.
 const getStockStartDate = async (): Promise<Date> => {
-  return new Date("2026-12-11T09:30:00.000Z");
+  return new Date("2026-12-11T03:30:00.000Z");
 };
 
 // End of today's date in Bangladesh, so a delivery dated today is always
@@ -211,6 +212,8 @@ const computeAssignmentsUncached = async (): Promise<AssignmentResult> => {
 
   const lines: AssignmentLine[] = [];
   const counted = new Set<number>();
+  const startDate = await getStockStartDate();
+  let recentQty = 0;
 
   for (const group of groups.values()) {
     // Base type = earliest created (ties: lowest id)
@@ -240,16 +243,17 @@ const computeAssignmentsUncached = async (): Promise<AssignmentResult> => {
         if (isBase || !baseKeys.has(lotCountKeyOf(line))) {
           lines.push(line);
           counted.add(c.id);
+          if (c.workOrder.createdAt >= startDate) recentQty += line.qty;
         }
       }
     }
   }
 
-  return { lines, countedCompositions: counted.size };
+  return { lines, countedCompositions: counted.size, recentQty };
 };
 
 const computeAssignments = (): Promise<AssignmentResult> =>
-  getRedisCached("yarn-stock:assignments", computeAssignmentsUncached, 5);
+  getRedisCached("yarn-stock:assignments:v2", computeAssignmentsUncached, 5);
 
 // --------------------------------------------------
 // ENDPOINT: Stock Status Summary
@@ -302,8 +306,29 @@ export const stockStatus = async (req: Request, res: Response) => {
       }
     }
 
-    // Not yet delivered (never below 0)
-    const remainingAssignedQty = Math.max(assignedQty - deliveredAgainstAssignment, 0);
+    // Card value: assigned - delivered, only for work orders created since the start
+    const recentDelivered = await prisma.deliveries.aggregate({
+      where: {
+        deliveryDate: deliveryDateRange,
+        OR: [
+          { deliveryType: { equals: DELIVERY_TYPES.YARN_DELIVERY, mode: "insensitive" } },
+          { deliveryType: { equals: DELIVERY_TYPES.YARN_DELIVERY_FOR_YD, mode: "insensitive" } },
+        ],
+        composition: {
+          status: { equals: ASSIGNED_STATUS, mode: "insensitive" },
+          workOrder: {
+            isCancelled: false,
+            createdAt: { gte: stockStartDate },
+            OR: [
+              { orderType: { equals: WORK_ORDER_TYPES.KNITTING, mode: "insensitive" } },
+              { orderType: { equals: WORK_ORDER_TYPES.YARN_DYEING, mode: "insensitive" } },
+            ],
+          },
+        },
+      },
+      _sum: { deliveryQty: true },
+    });
+    const cardAssignQty = Math.max(assignment.recentQty - num(recentDelivered._sum.deliveryQty), 0);
 
     // 2. Spinning Movement
     const spinSum = (type: string): number =>
@@ -338,7 +363,7 @@ export const stockStatus = async (req: Request, res: Response) => {
       success: true,
       data: {
         assignedStock: {
-          totalQty: round2(remainingAssignedQty), // card: assigned - delivered
+          totalQty: round2(cardAssignQty), // assigned - delivered since the start
           totalAssignedQty: round2(assignedQty), // original assigned qty
           deliveredQty: round2(deliveredAgainstAssignment),
           totalCount: assignment.countedCompositions,
@@ -385,11 +410,10 @@ export const stockStatus = async (req: Request, res: Response) => {
 // Records whose PI / lot / yarn count could not be resolved are NOT dropped:
 // they appear as rows flagged `unresolved: true`.
 //
-// assignQty in each row is the work order qty. Deliveries do not reduce it.
+// assignQty in each row is assigned qty minus delivered qty (per lot, never below 0).
 // --------------------------------------------------
 
-export const yarnStockTable = async (req: Request, res: Response) => {
-  try {
+const buildStockTable = async () => {
     const stockStartDate = await getStockStartDate();
     // Match the summary endpoint: future-dated deliveries are not deducted yet.
     const stockAsOfDate = getStockAsOfDate();
@@ -792,7 +816,7 @@ export const yarnStockTable = async (req: Request, res: Response) => {
           ...row,
           received,
           returnSpinning,
-          assignQty: isBaseRow && totals ? round2(totals.assignQty) : 0, // work order qty
+          assignQty: remainingAssignQty, // assigned - delivered, per lot
           remainingAssignQty, // assigned - delivered
           totalAssignedQty, // original assigned qty
           openingStock: 0,
@@ -815,7 +839,7 @@ export const yarnStockTable = async (req: Request, res: Response) => {
           a.batchNo.localeCompare(b.batchNo)
       );
 
-    return res.status(200).json({
+    return {
       success: true,
       total: data.length,
       data,
@@ -825,7 +849,12 @@ export const yarnStockTable = async (req: Request, res: Response) => {
         totalPhysicalBalance: round2(totalPhysical),
         unresolvedRows: data.filter((r) => r.unresolved).length,
       },
-    });
+    };
+};
+
+export const yarnStockTable = async (req: Request, res: Response) => {
+  try {
+    return res.status(200).json(await buildStockTable());
   } catch (error) {
     console.error("yarnStockTable error:", error);
     return res.status(500).json({ success: false, message: "Failed to fetch yarn stock table data" });
