@@ -88,6 +88,7 @@ type YarnStockRow = {
   assignBalance: number;
   openingStock: number;
   deliveryKnitting: number;
+  deliveredOnOpen: number; // delivered against counted (open) orders only
   returnFromKnitting: number;
   deliveryForYd: number;
   returnFromYd: number;
@@ -111,6 +112,7 @@ type AssignmentLine = {
 type AssignmentResult = {
   lines: AssignmentLine[];
   countedCompositions: number;
+  countedIds: number[]; // compositions that make up the open assigned qty
   recentQty: number; // qty from work orders created since the stock start
 };
 
@@ -249,11 +251,11 @@ const computeAssignmentsUncached = async (): Promise<AssignmentResult> => {
     }
   }
 
-  return { lines, countedCompositions: counted.size, recentQty };
+  return { lines, countedCompositions: counted.size, countedIds: Array.from(counted), recentQty };
 };
 
 const computeAssignments = (): Promise<AssignmentResult> =>
-  getRedisCached("yarn-stock:assignments:v2", computeAssignmentsUncached, 5);
+  getRedisCached("yarn-stock:assignments:v3", computeAssignmentsUncached, 5);
 
 // --------------------------------------------------
 // ENDPOINT: Stock Status Summary
@@ -314,17 +316,8 @@ export const stockStatus = async (req: Request, res: Response) => {
           { deliveryType: { equals: DELIVERY_TYPES.YARN_DELIVERY, mode: "insensitive" } },
           { deliveryType: { equals: DELIVERY_TYPES.YARN_DELIVERY_FOR_YD, mode: "insensitive" } },
         ],
-        composition: {
-          status: { equals: ASSIGNED_STATUS, mode: "insensitive" },
-          workOrder: {
-            isCancelled: false,
-            createdAt: { gte: stockStartDate },
-            OR: [
-              { orderType: { equals: WORK_ORDER_TYPES.KNITTING, mode: "insensitive" } },
-              { orderType: { equals: WORK_ORDER_TYPES.YARN_DYEING, mode: "insensitive" } },
-            ],
-          },
-        },
+        yarnCompId: { in: assignment.countedIds },
+        composition: { workOrder: { createdAt: { gte: stockStartDate } } },
       },
       _sum: { deliveryQty: true },
     });
@@ -415,444 +408,455 @@ export const stockStatus = async (req: Request, res: Response) => {
 // --------------------------------------------------
 
 const buildStockTable = async () => {
-    const stockStartDate = await getStockStartDate();
-    // Match the summary endpoint: future-dated deliveries are not deducted yet.
-    const stockAsOfDate = getStockAsOfDate();
-    const deliveryDateRange = {
-      ...(stockStartDate ? { gte: stockStartDate } : {}),
-      lte: stockAsOfDate,
-    };
+  const stockStartDate = await getStockStartDate();
+  // Match the summary endpoint: future-dated deliveries are not deducted yet.
+  const stockAsOfDate = getStockAsOfDate();
+  const deliveryDateRange = {
+    ...(stockStartDate ? { gte: stockStartDate } : {}),
+    lte: stockAsOfDate,
+  };
 
-    // Fetch all necessary data in parallel
-    const [movements, assignment, deliveries] = await Promise.all([
-      getRedisCached("yarn-stock:table:spinning-movements", () => prisma.spinningYarnMovement.findMany({
-        where: { movementDate: { gte: stockStartDate } },
-        select: {
-          movementType: true,
-          movementDate: true,
-          movementQty: true,
-          lotNo: true,
-          yarnCount: true,
-          yarnPoItems: {
-            select: {
-              composition: true,
-              yarnCount: true,
-              yarnPo: { select: { piNo: true, lcNo: true, supplierName: true } },
-            },
-          },
-        },
-        orderBy: { movementDate: "asc" },
-      }), 5),
-      computeAssignments(),
-      prisma.deliveries.findMany({
-        where: {
-          deliveryDate: deliveryDateRange,
-          OR: [
-            { deliveryType: { equals: DELIVERY_TYPES.YARN_DELIVERY, mode: "insensitive" } },
-            { deliveryType: { equals: DELIVERY_TYPES.YARN_RETURN, mode: "insensitive" } },
-            { deliveryType: { equals: DELIVERY_TYPES.YARN_DELIVERY_FOR_YD, mode: "insensitive" } },
-            { deliveryType: { equals: DELIVERY_TYPES.YARN_RETURN_FROM_YD, mode: "insensitive" } },
-          ],
-        },
-        select: {
-          id: true,
-          yarnId: true,
-          piId: true,
-          lotNo: true,
-          yarnCount: true,
-          batchNo: true,
-          deliveryQty: true,
-          deliveryType: true,
-          deliveryDate: true,
-          composition: {
-            select: {
-              piId: true,
-              lotNo: true,
-              yarnCount: true,
-              yarnColors: { select: { lotNo: true, yarnCount: true, piId: true } },
-            },
-          },
-        },
-      }),
-    ]);
-
-    // Redis JSON serialization turns Date values into ISO strings.
-    for (const movement of movements) {
-      (movement as any).movementDate = new Date((movement as any).movementDate);
-    }
-    for (const delivery of deliveries) {
-      (delivery as any).deliveryDate = new Date((delivery as any).deliveryDate);
-    }
-
-    // --------------------------------------------------
-    // YARN DYE: lot / PI / count live on the yarn color booking
-    // (deliveries.yarnId = YarnColorBooking.id)
-    // --------------------------------------------------
-
-    const isYarnDye = (deliveryType: string): boolean => {
-      const type = normalize(deliveryType);
-      return type === N_DELIVERY.YARN_DELIVERY_FOR_YD || type === N_DELIVERY.YARN_RETURN_FROM_YD;
-    };
-
-    const ydYarnIds = deliveries.filter((d) => isYarnDye(d.deliveryType)).map((d) => d.yarnId);
-
-    const colorBookings = ydYarnIds.length
-      ? await prisma.yarnColorBooking.findMany({
-          where: { id: { in: ydYarnIds } },
-          select: { id: true, lotNo: true, piId: true, yarnCount: true },
-        })
-      : [];
-    const bookingById = new Map(colorBookings.map((b) => [b.id, b]));
-
-    // Yarn count of a spinning movement: its own value, else the PO item's count
-    const movementCount = (m: (typeof movements)[number]): string =>
-      clean(m.yarnCount) || clean(m.yarnPoItems?.yarnCount);
-
-    // --------------------------------------------------
-    // KNOWN (PI, count) COMBINATIONS PER LOT - used to complete missing PI / count
-    // only when exactly ONE combination exists for the lot.
-    // --------------------------------------------------
-
-    const lotIndex = new Map<string, Map<string, { piNo: string; yarnCount: string }>>();
-    const registerCombo = (piNo: string, lotNo: string, yarnCount: string) => {
-      if (!lotNo) return;
-      const lotKey = normalize(lotNo);
-      let combos = lotIndex.get(lotKey);
-      if (!combos) {
-        combos = new Map();
-        lotIndex.set(lotKey, combos);
-      }
-      combos.set(JSON.stringify([normalize(piNo), normalize(yarnCount)]), { piNo, yarnCount });
-    };
-
-    const resolveFromIndex = (lotNo: string, piNo: string, yarnCount: string) => {
-      const combos = lotIndex.get(normalize(lotNo));
-      if (!combos) return null;
-      const candidates = Array.from(combos.values()).filter(
-        (c) =>
-          (!piNo || normalize(c.piNo) === normalize(piNo)) &&
-          (!yarnCount || normalize(c.yarnCount) === normalize(yarnCount))
-      );
-      return candidates.length === 1 ? candidates[0]! : null;
-    };
-
-    movements.forEach((m) => registerCombo(clean(m.yarnPoItems?.yarnPo?.piNo), clean(m.lotNo), movementCount(m)));
-
-    // --------------------------------------------------
-    // ASSIGNMENTS: complete missing PI / count, then merge identical keys
-    // --------------------------------------------------
-
-    const assignedByKey = new Map<string, AssignmentLine>();
-    for (const line of assignment.lines) {
-      let piNo = line.piNo;
-      let yarnCount = line.yarnCount;
-
-      if (!piNo || !yarnCount) {
-        const hit = resolveFromIndex(line.lotNo, piNo, yarnCount);
-        if (hit) {
-          if (!piNo) piNo = hit.piNo;
-          if (!yarnCount) yarnCount = hit.yarnCount;
-        }
-      }
-
-      const key = makeKey(piNo, line.lotNo, yarnCount);
-      const existing = assignedByKey.get(key);
-      if (existing) existing.qty += line.qty;
-      else assignedByKey.set(key, { piNo, lotNo: line.lotNo, yarnCount, qty: line.qty });
-    }
-
-    assignedByKey.forEach((a) => {
-      if (a.piNo && a.yarnCount) registerCombo(a.piNo, a.lotNo, a.yarnCount);
-    });
-
-    // --------------------------------------------------
-    // DELIVERY RESOLUTION
-    // --------------------------------------------------
-
-    const resolvedDeliveries = deliveries.map((delivery) => {
-      const comp = delivery.composition;
-      const booking = isYarnDye(delivery.deliveryType) ? bookingById.get(delivery.yarnId) : undefined;
-
-      // 1. Yarn color booking (yarn dye), then the delivery's own fields
-      let piNo = clean(booking?.piId) || clean(delivery.piId);
-      let lotNo = clean(booking?.lotNo) || clean(delivery.lotNo);
-      let yarnCount = clean(booking?.yarnCount) || clean(delivery.yarnCount);
-      const batchNo = clean(delivery.batchNo);
-
-      // 2. Fallback to Composition
-      if (!piNo) piNo = clean(comp?.piId);
-      if (!lotNo) lotNo = clean(comp?.lotNo);
-      if (!yarnCount) yarnCount = clean(comp?.yarnCount);
-
-      // 3. Yarn Dyeing (composition may be generic, colors are specific)
-      if (lotNo && comp?.yarnColors?.length) {
-        const matches = comp.yarnColors.filter(
-          (color) => normalize(color.lotNo) === normalize(lotNo) && (!piNo || normalize(color.piId) === normalize(piNo))
-        );
-
-        const distinctCounts = [...new Set(matches.map((c) => clean(c.yarnCount)).filter(Boolean))];
-        if (!yarnCount && distinctCounts.length === 1) yarnCount = distinctCounts[0] ?? "";
-
-        const distinctPis = [...new Set(matches.map((c) => clean(c.piId)).filter(Boolean))];
-        if (!piNo && distinctPis.length === 1) piNo = distinctPis[0] ?? "";
-      }
-
-      // 4. Last resort: exactly one known combination for this lot
-      if (lotNo && (!piNo || !yarnCount)) {
-        const hit = resolveFromIndex(lotNo, piNo, yarnCount);
-        if (hit) {
-          if (!piNo) piNo = hit.piNo;
-          if (!yarnCount) yarnCount = hit.yarnCount;
-        }
-      }
-
-      return { delivery, lotNo, piNo, yarnCount, batchNo };
-    });
-
-    // Deliveries whose PI / lot / count could not be fully resolved.
-    const ambiguousIds = resolvedDeliveries
-      .filter((item) => !item.piNo || !item.lotNo || !item.yarnCount)
-      .map((item) => item.delivery.id);
-
-    // --------------------------------------------------
-    // PI METADATA
-    // --------------------------------------------------
-
-    const piNumbers = new Set<string>();
-    movements.forEach((m) => {
-      const pi = clean(m.yarnPoItems?.yarnPo?.piNo);
-      if (pi) piNumbers.add(pi);
-    });
-    assignedByKey.forEach((a) => {
-      if (a.piNo) piNumbers.add(a.piNo);
-    });
-    resolvedDeliveries.forEach((d) => {
-      if (d.piNo) piNumbers.add(d.piNo);
-    });
-
-    const piMasters = piNumbers.size
-      ? await getRedisCached("yarn-stock:table:pi-metadata:v2:"+Array.from(piNumbers).sort().join("|"), () => prisma.yarnPoModel.findMany({
-          where: { piNo: { in: Array.from(piNumbers) } },
+  // Fetch all necessary data in parallel
+  const [movements, assignment, deliveries] = await Promise.all([
+    getRedisCached("yarn-stock:table:spinning-movements", () => prisma.spinningYarnMovement.findMany({
+      where: { movementDate: { gte: stockStartDate } },
+      select: {
+        movementType: true,
+        movementDate: true,
+        movementQty: true,
+        lotNo: true,
+        yarnCount: true,
+        yarnPoItems: {
           select: {
-            piNo: true,
-            lcNo: true,
-            supplierName: true,
-            items: { select: { yarnCount: true, composition: true } },
+            composition: true,
+            yarnCount: true,
+            yarnPo: { select: { piNo: true, lcNo: true, supplierName: true } },
           },
-        }), 5)
-      : [];
+        },
+      },
+      orderBy: { movementDate: "asc" },
+    }), 5),
+    computeAssignments(),
+    prisma.deliveries.findMany({
+      where: {
+        deliveryDate: deliveryDateRange,
+        OR: [
+          { deliveryType: { equals: DELIVERY_TYPES.YARN_DELIVERY, mode: "insensitive" } },
+          { deliveryType: { equals: DELIVERY_TYPES.YARN_RETURN, mode: "insensitive" } },
+          { deliveryType: { equals: DELIVERY_TYPES.YARN_DELIVERY_FOR_YD, mode: "insensitive" } },
+          { deliveryType: { equals: DELIVERY_TYPES.YARN_RETURN_FROM_YD, mode: "insensitive" } },
+        ],
+      },
+      select: {
+        id: true,
+        yarnId: true,
+        yarnCompId: true,
+        piId: true,
+        lotNo: true,
+        yarnCount: true,
+        batchNo: true,
+        deliveryQty: true,
+        deliveryType: true,
+        deliveryDate: true,
+        composition: {
+          select: {
+            piId: true,
+            lotNo: true,
+            yarnCount: true,
+            yarnColors: { select: { lotNo: true, yarnCount: true, piId: true } },
+          },
+        },
+      },
+    }),
+  ]);
 
-    const piMetadata = new Map<string, PiMetadata>();
-    piMasters.forEach((pi) => {
-      const previousItems = piMetadata.get(normalize(pi.piNo))?.items ?? [];
-      piMetadata.set(normalize(pi.piNo), {
-        items: [...previousItems, ...pi.items],
-        piNo: pi.piNo,
-        lcNo: clean(pi.lcNo),
-        supplierName: clean(pi.supplierName),
-      });
-    });
+  // Redis JSON serialization turns Date values into ISO strings.
+  for (const movement of movements) {
+    (movement as any).movementDate = new Date((movement as any).movementDate);
+  }
+  for (const delivery of deliveries) {
+    (delivery as any).deliveryDate = new Date((delivery as any).deliveryDate);
+  }
 
-    // --------------------------------------------------
-    // ROW BUILDING
-    // --------------------------------------------------
+  // --------------------------------------------------
+  // YARN DYE: lot / PI / count live on the yarn color booking
+  // (deliveries.yarnId = YarnColorBooking.id)
+  // --------------------------------------------------
 
-    const rows = new Map<string, YarnStockRow>();
+  const isYarnDye = (deliveryType: string): boolean => {
+    const type = normalize(deliveryType);
+    return type === N_DELIVERY.YARN_DELIVERY_FOR_YD || type === N_DELIVERY.YARN_RETURN_FROM_YD;
+  };
 
-    const getRow = (piNo: string, lotNo: string, yarnCount: string, batchNo = ""): YarnStockRow => {
-      const key = makeKey(piNo, lotNo, yarnCount, batchNo);
-      let row = rows.get(key);
-      if (!row) {
-        const meta = piMetadata.get(normalize(piNo));
-        row = {
-          date: "",
-          supplierName: meta?.supplierName ?? "",
-          piNo: meta?.piNo ?? piNo,
-          lcNo: meta?.lcNo ?? "",
-          yarnCount,
-          composition: "",
-          lot: lotNo,
-          batchNo,
-          received: 0,
-          returnSpinning: 0,
-          assignQty: 0,
-          assignBalance: 0,
-          openingStock: 0,
-          deliveryKnitting: 0,
-          returnFromKnitting: 0,
-          deliveryForYd: 0,
-          returnFromYd: 0,
-          physicalBalance: null,
-        };
-        rows.set(key, row);
+  const ydYarnIds = deliveries.filter((d) => isYarnDye(d.deliveryType)).map((d) => d.yarnId);
+
+  const colorBookings = ydYarnIds.length
+    ? await prisma.yarnColorBooking.findMany({
+      where: { id: { in: ydYarnIds } },
+      select: { id: true, lotNo: true, piId: true, yarnCount: true },
+    })
+    : [];
+  const bookingById = new Map(colorBookings.map((b) => [b.id, b]));
+
+  // Yarn count of a spinning movement: its own value, else the PO item's count
+  const movementCount = (m: (typeof movements)[number]): string =>
+    clean(m.yarnCount) || clean(m.yarnPoItems?.yarnCount);
+
+  // --------------------------------------------------
+  // KNOWN (PI, count) COMBINATIONS PER LOT - used to complete missing PI / count
+  // only when exactly ONE combination exists for the lot.
+  // --------------------------------------------------
+
+  const lotIndex = new Map<string, Map<string, { piNo: string; yarnCount: string }>>();
+  const registerCombo = (piNo: string, lotNo: string, yarnCount: string) => {
+    if (!lotNo) return;
+    const lotKey = normalize(lotNo);
+    let combos = lotIndex.get(lotKey);
+    if (!combos) {
+      combos = new Map();
+      lotIndex.set(lotKey, combos);
+    }
+    combos.set(JSON.stringify([normalize(piNo), normalize(yarnCount)]), { piNo, yarnCount });
+  };
+
+  const resolveFromIndex = (lotNo: string, piNo: string, yarnCount: string) => {
+    const combos = lotIndex.get(normalize(lotNo));
+    if (!combos) return null;
+    const candidates = Array.from(combos.values()).filter(
+      (c) =>
+        (!piNo || normalize(c.piNo) === normalize(piNo)) &&
+        (!yarnCount || normalize(c.yarnCount) === normalize(yarnCount))
+    );
+    return candidates.length === 1 ? candidates[0]! : null;
+  };
+
+  movements.forEach((m) => registerCombo(clean(m.yarnPoItems?.yarnPo?.piNo), clean(m.lotNo), movementCount(m)));
+
+  // --------------------------------------------------
+  // ASSIGNMENTS: complete missing PI / count, then merge identical keys
+  // --------------------------------------------------
+
+  const assignedByKey = new Map<string, AssignmentLine>();
+  for (const line of assignment.lines) {
+    let piNo = line.piNo;
+    let yarnCount = line.yarnCount;
+
+    if (!piNo || !yarnCount) {
+      const hit = resolveFromIndex(line.lotNo, piNo, yarnCount);
+      if (hit) {
+        if (!piNo) piNo = hit.piNo;
+        if (!yarnCount) yarnCount = hit.yarnCount;
       }
-      return row;
-    };
-
-    const updateDate = (row: YarnStockRow, date: Date) => {
-      const formatted = toDateString(date);
-      if (!row.date || formatted < row.date) row.date = formatted;
-    };
-
-    // 1. Spinning Movements
-    for (const m of movements) {
-      const row = getRow(clean(m.yarnPoItems?.yarnPo?.piNo), clean(m.lotNo), movementCount(m));
-
-      const type = normalize(m.movementType);
-      if (type === N_MOVEMENT.IN) row.received += num(m.movementQty);
-      else if (type === N_MOVEMENT.OUT) row.returnSpinning += num(m.movementQty);
-
-      updateDate(row, m.movementDate);
-      if (!row.composition) row.composition = clean(m.yarnPoItems?.composition);
     }
 
-    // 2. Assignments
-    for (const a of assignedByKey.values()) {
-      const row = getRow(a.piNo, a.lotNo, a.yarnCount);
-      row.assignQty += a.qty;
-    }
+    const key = makeKey(piNo, line.lotNo, yarnCount);
+    const existing = assignedByKey.get(key);
+    if (existing) existing.qty += line.qty;
+    else assignedByKey.set(key, { piNo, lotNo: line.lotNo, yarnCount, qty: line.qty });
+  }
 
-    // 3. Deliveries
-    for (const item of resolvedDeliveries) {
-      const { delivery, lotNo, piNo, yarnCount, batchNo } = item;
-      const type = normalize(delivery.deliveryType);
-      const qty = num(delivery.deliveryQty);
+  assignedByKey.forEach((a) => {
+    if (a.piNo && a.yarnCount) registerCombo(a.piNo, a.lotNo, a.yarnCount);
+  });
 
-      // Yarn returned from dyeing goes into a batch-specific bucket
-      const stockBatchNo = type === N_DELIVERY.YARN_RETURN_FROM_YD ? batchNo : "";
+  // --------------------------------------------------
+  // DELIVERY RESOLUTION
+  // --------------------------------------------------
 
-      // The base (no batch) row must always exist for the lot
-      getRow(piNo, lotNo, yarnCount, "");
-      const row = getRow(piNo, lotNo, yarnCount, stockBatchNo);
+  const resolvedDeliveries = deliveries.map((delivery) => {
+    const comp = delivery.composition;
+    const booking = isYarnDye(delivery.deliveryType) ? bookingById.get(delivery.yarnId) : undefined;
 
-      if (type === N_DELIVERY.YARN_DELIVERY) row.deliveryKnitting += qty;
-      else if (type === N_DELIVERY.YARN_RETURN) row.returnFromKnitting += qty;
-      else if (type === N_DELIVERY.YARN_DELIVERY_FOR_YD) row.deliveryForYd += qty;
-      else if (type === N_DELIVERY.YARN_RETURN_FROM_YD) row.returnFromYd += qty;
+    // 1. Yarn color booking (yarn dye), then the delivery's own fields
+    let piNo = clean(booking?.piId) || clean(delivery.piId);
+    let lotNo = clean(booking?.lotNo) || clean(delivery.lotNo);
+    let yarnCount = clean(booking?.yarnCount) || clean(delivery.yarnCount);
+    const batchNo = clean(delivery.batchNo);
 
-      updateDate(row, delivery.deliveryDate);
-    }
+    // 2. Fallback to Composition
+    if (!piNo) piNo = clean(comp?.piId);
+    if (!lotNo) lotNo = clean(comp?.lotNo);
+    if (!yarnCount) yarnCount = clean(comp?.yarnCount);
 
-    // Rows without a spinning receipt have no composition yet: take it from the
-    // yarn PO of the same PI (same yarn count, or the only composition on the PI).
-    for (const row of rows.values()) {
-      if (row.composition) continue;
-      const items = piMetadata.get(normalize(row.piNo))?.items ?? [];
-      const sameCount = items.filter((i) => normalize(i.yarnCount) === normalize(row.yarnCount));
-      const names = [
-        ...new Set((sameCount.length ? sameCount : items).map((i) => clean(i.composition)).filter(Boolean)),
-      ];
-      if (names.length === 1) row.composition = names[0]!;
-    }
-
-    // --------------------------------------------------
-    // LOT-LEVEL TOTALS
-    // --------------------------------------------------
-
-    const lotTotals = new Map<
-      string,
-      {
-        received: number;
-        returnSpinning: number;
-        assignQty: number;
-        returnFromKnitting: number;
-        returnFromYd: number;
-        delivered: number; // knitting + YD deliveries across all batch rows of the lot
-      }
-    >();
-
-    for (const row of rows.values()) {
-      const key = makeKey(row.piNo, row.lot, row.yarnCount);
-      let t = lotTotals.get(key);
-      if (!t) {
-        t = { received: 0, returnSpinning: 0, assignQty: 0, returnFromKnitting: 0, returnFromYd: 0, delivered: 0 };
-        lotTotals.set(key, t);
-      }
-      t.received += row.received;
-      t.returnSpinning += row.returnSpinning;
-      t.assignQty += row.assignQty;
-      t.returnFromKnitting += row.returnFromKnitting;
-      t.returnFromYd += row.returnFromYd;
-      t.delivered += row.deliveryKnitting + row.deliveryForYd;
-    }
-
-    // --------------------------------------------------
-    // FINAL RESPONSE
-    // --------------------------------------------------
-
-    let totalPhysical = 0;
-
-    const data = Array.from(rows.values())
-      .map((row) => {
-        const received = round2(row.received);
-        const returnSpinning = round2(row.returnSpinning);
-        const deliveryKnitting = round2(row.deliveryKnitting);
-        const returnFromKnitting = round2(row.returnFromKnitting);
-        const deliveryForYd = round2(row.deliveryForYd);
-        const returnFromYd = round2(row.returnFromYd);
-
-        const totals = lotTotals.get(makeKey(row.piNo, row.lot, row.yarnCount));
-        const isBaseRow = row.batchNo === "";
-
-        const totalAssignedQty = round2(row.assignQty);
-
-        // Not yet delivered (lot level, never below 0)
-        const remainingAssignQty =
-          isBaseRow && totals ? round2(Math.max(totals.assignQty - totals.delivered, 0)) : 0;
-
-        // Assign Balance = lot's physical stock - assigned qty still to be delivered.
-        // Delivery beyond the assigned qty therefore reduces the free stock too.
-        const assignBalance =
-          isBaseRow && totals
-            ? round2(
-                totals.received - totals.returnSpinning - totals.delivered +
-                  totals.returnFromKnitting + totals.returnFromYd - remainingAssignQty
-              )
-            : 0;
-
-        const calculatedPhysicalBalance = round2(
-          received - returnSpinning - deliveryKnitting - deliveryForYd + returnFromKnitting + returnFromYd
-        );
-        totalPhysical += calculatedPhysicalBalance;
-
-        return {
-          ...row,
-          received,
-          returnSpinning,
-          assignQty: remainingAssignQty, // assigned - delivered, per lot
-          remainingAssignQty, // assigned - delivered
-          totalAssignedQty, // original assigned qty
-          openingStock: 0,
-          assignBalance,
-          deliveryKnitting,
-          returnFromKnitting,
-          deliveryForYd,
-          returnFromYd,
-          calculatedPhysicalBalance,
-          noSpinningRecord: received === 0 && returnSpinning === 0,
-          unresolved: !row.piNo || !row.lot || !row.yarnCount,
-        };
-      })
-      .sort(
-        (a, b) =>
-          a.date.localeCompare(b.date) ||
-          a.piNo.localeCompare(b.piNo) ||
-          a.lot.localeCompare(b.lot) ||
-          a.yarnCount.localeCompare(b.yarnCount) ||
-          a.batchNo.localeCompare(b.batchNo)
+    // 3. Yarn Dyeing (composition may be generic, colors are specific)
+    if (lotNo && comp?.yarnColors?.length) {
+      const matches = comp.yarnColors.filter(
+        (color) => normalize(color.lotNo) === normalize(lotNo) && (!piNo || normalize(color.piId) === normalize(piNo))
       );
 
-    return {
-      success: true,
-      total: data.length,
-      data,
-      lotPhysicalBalances: [],
-      ambiguousDeliveryIds: ambiguousIds.length > 0 ? ambiguousIds : undefined,
-      summary: {
-        totalPhysicalBalance: round2(totalPhysical),
-        unresolvedRows: data.filter((r) => r.unresolved).length,
+      const distinctCounts = [...new Set(matches.map((c) => clean(c.yarnCount)).filter(Boolean))];
+      if (!yarnCount && distinctCounts.length === 1) yarnCount = distinctCounts[0] ?? "";
+
+      const distinctPis = [...new Set(matches.map((c) => clean(c.piId)).filter(Boolean))];
+      if (!piNo && distinctPis.length === 1) piNo = distinctPis[0] ?? "";
+    }
+
+    // 4. Last resort: exactly one known combination for this lot
+    if (lotNo && (!piNo || !yarnCount)) {
+      const hit = resolveFromIndex(lotNo, piNo, yarnCount);
+      if (hit) {
+        if (!piNo) piNo = hit.piNo;
+        if (!yarnCount) yarnCount = hit.yarnCount;
+      }
+    }
+
+    return { delivery, lotNo, piNo, yarnCount, batchNo };
+  });
+
+  // Deliveries whose PI / lot / count could not be fully resolved.
+  const ambiguousIds = resolvedDeliveries
+    .filter((item) => !item.piNo || !item.lotNo || !item.yarnCount)
+    .map((item) => item.delivery.id);
+
+  // --------------------------------------------------
+  // PI METADATA
+  // --------------------------------------------------
+
+  const piNumbers = new Set<string>();
+  movements.forEach((m) => {
+    const pi = clean(m.yarnPoItems?.yarnPo?.piNo);
+    if (pi) piNumbers.add(pi);
+  });
+  assignedByKey.forEach((a) => {
+    if (a.piNo) piNumbers.add(a.piNo);
+  });
+  resolvedDeliveries.forEach((d) => {
+    if (d.piNo) piNumbers.add(d.piNo);
+  });
+
+  const piMasters = piNumbers.size
+    ? await getRedisCached("yarn-stock:table:pi-metadata:v2:" + Array.from(piNumbers).sort().join("|"), () => prisma.yarnPoModel.findMany({
+      where: { piNo: { in: Array.from(piNumbers) } },
+      select: {
+        piNo: true,
+        lcNo: true,
+        supplierName: true,
+        items: { select: { yarnCount: true, composition: true } },
       },
-    };
+    }), 5)
+    : [];
+
+  const piMetadata = new Map<string, PiMetadata>();
+  piMasters.forEach((pi) => {
+    const previousItems = piMetadata.get(normalize(pi.piNo))?.items ?? [];
+    piMetadata.set(normalize(pi.piNo), {
+      items: [...previousItems, ...pi.items],
+      piNo: pi.piNo,
+      lcNo: clean(pi.lcNo),
+      supplierName: clean(pi.supplierName),
+    });
+  });
+
+  // --------------------------------------------------
+  // ROW BUILDING
+  // --------------------------------------------------
+
+  const rows = new Map<string, YarnStockRow>();
+
+  const getRow = (piNo: string, lotNo: string, yarnCount: string, batchNo = ""): YarnStockRow => {
+    const key = makeKey(piNo, lotNo, yarnCount, batchNo);
+    let row = rows.get(key);
+    if (!row) {
+      const meta = piMetadata.get(normalize(piNo));
+      row = {
+        date: "",
+        supplierName: meta?.supplierName ?? "",
+        piNo: meta?.piNo ?? piNo,
+        lcNo: meta?.lcNo ?? "",
+        yarnCount,
+        composition: "",
+        lot: lotNo,
+        batchNo,
+        received: 0,
+        returnSpinning: 0,
+        assignQty: 0,
+        assignBalance: 0,
+        openingStock: 0,
+        deliveryKnitting: 0,
+        deliveredOnOpen: 0,
+        returnFromKnitting: 0,
+        deliveryForYd: 0,
+        returnFromYd: 0,
+        physicalBalance: null,
+      };
+      rows.set(key, row);
+    }
+    return row;
+  };
+
+  const updateDate = (row: YarnStockRow, date: Date) => {
+    const formatted = toDateString(date);
+    if (!row.date || formatted < row.date) row.date = formatted;
+  };
+
+  // 1. Spinning Movements
+  for (const m of movements) {
+    const row = getRow(clean(m.yarnPoItems?.yarnPo?.piNo), clean(m.lotNo), movementCount(m));
+
+    const type = normalize(m.movementType);
+    if (type === N_MOVEMENT.IN) row.received += num(m.movementQty);
+    else if (type === N_MOVEMENT.OUT) row.returnSpinning += num(m.movementQty);
+
+    updateDate(row, m.movementDate);
+    if (!row.composition) row.composition = clean(m.yarnPoItems?.composition);
+  }
+
+  // 2. Assignments
+  for (const a of assignedByKey.values()) {
+    const row = getRow(a.piNo, a.lotNo, a.yarnCount);
+    row.assignQty += a.qty;
+  }
+
+  // 3. Deliveries
+  const openIds = new Set(assignment.countedIds);
+  for (const item of resolvedDeliveries) {
+    const { delivery, lotNo, piNo, yarnCount, batchNo } = item;
+    const type = normalize(delivery.deliveryType);
+    const qty = num(delivery.deliveryQty);
+
+    // Yarn returned from dyeing goes into a batch-specific bucket
+    const stockBatchNo = type === N_DELIVERY.YARN_RETURN_FROM_YD ? batchNo : "";
+
+    // The base (no batch) row must always exist for the lot
+    getRow(piNo, lotNo, yarnCount, "");
+    const row = getRow(piNo, lotNo, yarnCount, stockBatchNo);
+
+    if (type === N_DELIVERY.YARN_DELIVERY) row.deliveryKnitting += qty;
+    else if (type === N_DELIVERY.YARN_RETURN) row.returnFromKnitting += qty;
+    else if (type === N_DELIVERY.YARN_DELIVERY_FOR_YD) row.deliveryForYd += qty;
+    else if (type === N_DELIVERY.YARN_RETURN_FROM_YD) row.returnFromYd += qty;
+
+    // Deliveries of SERVED / other orders reduce physical stock only
+    const isOut = type === N_DELIVERY.YARN_DELIVERY || type === N_DELIVERY.YARN_DELIVERY_FOR_YD;
+    if (isOut && delivery.yarnCompId !== null && openIds.has(delivery.yarnCompId)) {
+      row.deliveredOnOpen += qty;
+    }
+
+    updateDate(row, delivery.deliveryDate);
+  }
+
+  // Rows without a spinning receipt have no composition yet: take it from the
+  // yarn PO of the same PI (same yarn count, or the only composition on the PI).
+  for (const row of rows.values()) {
+    if (row.composition) continue;
+    const items = piMetadata.get(normalize(row.piNo))?.items ?? [];
+    const sameCount = items.filter((i) => normalize(i.yarnCount) === normalize(row.yarnCount));
+    const names = [
+      ...new Set((sameCount.length ? sameCount : items).map((i) => clean(i.composition)).filter(Boolean)),
+    ];
+    if (names.length === 1) row.composition = names[0]!;
+  }
+
+  // --------------------------------------------------
+  // LOT-LEVEL TOTALS
+  // --------------------------------------------------
+
+  const lotTotals = new Map<
+    string,
+    {
+      received: number;
+      returnSpinning: number;
+      assignQty: number;
+      returnFromKnitting: number;
+      returnFromYd: number;
+      delivered: number; // knitting + YD deliveries across all batch rows of the lot
+      deliveredOnOpen: number;
+    }
+  >();
+
+  for (const row of rows.values()) {
+    const key = makeKey(row.piNo, row.lot, row.yarnCount);
+    let t = lotTotals.get(key);
+    if (!t) {
+      t = { received: 0, returnSpinning: 0, assignQty: 0, returnFromKnitting: 0, returnFromYd: 0, delivered: 0, deliveredOnOpen: 0 };
+      lotTotals.set(key, t);
+    }
+    t.received += row.received;
+    t.returnSpinning += row.returnSpinning;
+    t.assignQty += row.assignQty;
+    t.returnFromKnitting += row.returnFromKnitting;
+    t.returnFromYd += row.returnFromYd;
+    t.delivered += row.deliveryKnitting + row.deliveryForYd;
+    t.deliveredOnOpen += row.deliveredOnOpen;
+  }
+
+  // --------------------------------------------------
+  // FINAL RESPONSE
+  // --------------------------------------------------
+
+  let totalPhysical = 0;
+
+  const data = Array.from(rows.values())
+    .map((row) => {
+      const received = round2(row.received);
+      const returnSpinning = round2(row.returnSpinning);
+      const deliveryKnitting = round2(row.deliveryKnitting);
+      const returnFromKnitting = round2(row.returnFromKnitting);
+      const deliveryForYd = round2(row.deliveryForYd);
+      const returnFromYd = round2(row.returnFromYd);
+
+      const totals = lotTotals.get(makeKey(row.piNo, row.lot, row.yarnCount));
+      const isBaseRow = row.batchNo === "";
+
+      const totalAssignedQty = round2(row.assignQty);
+
+      // Not yet delivered (lot level, never below 0)
+      const remainingAssignQty =
+        isBaseRow && totals ? round2(Math.max(totals.assignQty - totals.deliveredOnOpen, 0)) : 0;
+
+      // Assign Balance = lot's physical stock - assigned qty still to be delivered.
+      // Delivery beyond the assigned qty therefore reduces the free stock too.
+      const assignBalance =
+        isBaseRow && totals
+          ? round2(
+            totals.received - totals.returnSpinning - totals.delivered +
+            totals.returnFromKnitting + totals.returnFromYd - remainingAssignQty
+          )
+          : 0;
+
+      const calculatedPhysicalBalance = round2(
+        received - returnSpinning - deliveryKnitting - deliveryForYd + returnFromKnitting + returnFromYd
+      );
+      totalPhysical += calculatedPhysicalBalance;
+
+      return {
+        ...row,
+        received,
+        returnSpinning,
+        assignQty: remainingAssignQty, // assigned - delivered, per lot
+        remainingAssignQty, // assigned - delivered
+        totalAssignedQty, // original assigned qty
+        openingStock: 0,
+        assignBalance,
+        deliveryKnitting,
+        returnFromKnitting,
+        deliveryForYd,
+        returnFromYd,
+        calculatedPhysicalBalance,
+        noSpinningRecord: received === 0 && returnSpinning === 0,
+        unresolved: !row.piNo || !row.lot || !row.yarnCount,
+      };
+    })
+    .sort(
+      (a, b) =>
+        a.date.localeCompare(b.date) ||
+        a.piNo.localeCompare(b.piNo) ||
+        a.lot.localeCompare(b.lot) ||
+        a.yarnCount.localeCompare(b.yarnCount) ||
+        a.batchNo.localeCompare(b.batchNo)
+    );
+
+  return {
+    success: true,
+    total: data.length,
+    data,
+    lotPhysicalBalances: [],
+    ambiguousDeliveryIds: ambiguousIds.length > 0 ? ambiguousIds : undefined,
+    summary: {
+      totalPhysicalBalance: round2(totalPhysical),
+      unresolvedRows: data.filter((r) => r.unresolved).length,
+    },
+  };
 };
 
 export const yarnStockTable = async (req: Request, res: Response) => {
