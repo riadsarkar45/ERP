@@ -118,11 +118,11 @@ type AssignmentResult = {
 // HELPER: Get Stock Start Date
 // --------------------------------------------------
 
-// Fixed baseline: 11 December 2026, 9:30 AM Bangladesh time (UTC+6).
-// 9:30 AM Asia/Dhaka is 03:30 UTC. All stock movement and delivery
+// Fixed baseline: 11 December 2026, 3:30 PM Bangladesh time (UTC+6).
+// 3:30 PM Asia/Dhaka is 09:30 UTC. All stock movement and delivery
 // queries use this exact timestamp as their inclusive lower boundary.
 const getStockStartDate = async (): Promise<Date> => {
-  return new Date("2026-12-11T03:30:00.000Z");
+  return new Date("2026-12-11T09:30:00.000Z");
 };
 
 // End of today's date in Bangladesh, so a delivery dated today is always
@@ -355,7 +355,8 @@ export const stockStatus = async (req: Request, res: Response) => {
 
     // 4. Calculations
     const totalStock = spinningReceived - spinningReturned - stockYarnDelivered - stockYarnDyeDelivered + stockYarnReturned + stockYarnDyeReturned;
-    const assignBalance = spinningReceived - spinningReturned - assignedQty + stockYarnReturned + stockYarnDyeReturned;
+    const { data: tableRows } = await buildStockTable();
+    const assignBalance = tableRows.reduce((sum, row) => sum + row.assignBalance, 0);
     const reservedQty = Math.max(assignBalance, 0);
     const availableStock = Number(totalStock) - reservedQty;
 
@@ -799,11 +800,13 @@ const buildStockTable = async () => {
         const remainingAssignQty =
           isBaseRow && totals ? round2(Math.max(totals.assignQty - totals.delivered, 0)) : 0;
 
-        // Delivered yarn already reduces physical stock, so it is not deducted here.
+        // Assign Balance = lot's physical stock - assigned qty still to be delivered.
+        // Delivery beyond the assigned qty therefore reduces the free stock too.
         const assignBalance =
           isBaseRow && totals
             ? round2(
-                totals.received - totals.returnSpinning - totals.assignQty + totals.returnFromKnitting + totals.returnFromYd
+                totals.received - totals.returnSpinning - totals.delivered +
+                  totals.returnFromKnitting + totals.returnFromYd - remainingAssignQty
               )
             : 0;
 
