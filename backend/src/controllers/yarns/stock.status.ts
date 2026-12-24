@@ -46,6 +46,10 @@ const makeKey = (
 
 const toDateString = (date: Date): string => date.toISOString().slice(0, 10);
 
+// Calendar date in Bangladesh (UTC+6)
+const toDhakaDateString = (date: Date): string =>
+  toDateString(new Date(date.getTime() + 6 * 60 * 60 * 1000));
+
 // Safe number conversion (null, strings, Decimal)
 const num = (value: unknown): number => {
   if (value === null || value === undefined) return 0;
@@ -73,6 +77,12 @@ const N_ASSIGNED = normalize(ASSIGNED_STATUS);
 // TYPES
 // --------------------------------------------------
 
+type DeliveryHistoryEntry = {
+  date: string; // Bangladesh date, YYYY-MM-DD
+  type: string;
+  qty: number;
+};
+
 type YarnStockRow = {
   date: string;
   supplierName: string;
@@ -93,6 +103,7 @@ type YarnStockRow = {
   deliveryForYd: number;
   returnFromYd: number;
   physicalBalance: null;
+  deliveryHistory: DeliveryHistoryEntry[];
 };
 
 type PiMetadata = {
@@ -124,7 +135,7 @@ type AssignmentResult = {
 // 3:30 PM Asia/Dhaka is 09:30 UTC. All stock movement and delivery
 // queries use this exact timestamp as their inclusive lower boundary.
 const getStockStartDate = async (): Promise<Date> => {
-  return new Date("2026-12-11T09:30:00.000Z");
+  return new Date("2026-12-11T03:30:00.000Z");
 };
 
 // End of today's date in Bangladesh, so a delivery dated today is always
@@ -284,7 +295,7 @@ export const stockStatus = async (req: Request, res: Response) => {
       }),
       getRedisCached("yarn-stock:summary:spinning-groups", () => prisma.spinningYarnMovement.groupBy({
         by: ["movementType"],
-        where: { movementDate: { gte: stockStartDate } },
+        where: { movementDate: { gte: stockStartDate, lte: stockAsOfDate } },
         _sum: { movementQty: true },
         _count: { _all: true },
       }), 5),
@@ -350,8 +361,9 @@ export const stockStatus = async (req: Request, res: Response) => {
     const totalStock = spinningReceived - spinningReturned - stockYarnDelivered - stockYarnDyeDelivered + stockYarnReturned + stockYarnDyeReturned;
     const { data: tableRows } = await buildStockTable();
     const assignBalance = tableRows.reduce((sum, row) => sum + row.assignBalance, 0);
-    const reservedQty = Math.max(assignBalance, 0);
-    const availableStock = Number(totalStock) - reservedQty;
+    // assignBalance is the free stock; the rest of the physical stock is reserved
+    const availableStock = Math.max(assignBalance, 0);
+    const reservedQty = Number(totalStock) - availableStock;
 
     return res.status(200).json({
       success: true,
@@ -405,6 +417,7 @@ export const stockStatus = async (req: Request, res: Response) => {
 // they appear as rows flagged `unresolved: true`.
 //
 // assignQty in each row is assigned qty minus delivered qty (per lot, never below 0).
+// deliveryHistory lists date-wise qty per spinning movement type and delivery type.
 // --------------------------------------------------
 
 const buildStockTable = async () => {
@@ -419,7 +432,7 @@ const buildStockTable = async () => {
   // Fetch all necessary data in parallel
   const [movements, assignment, deliveries] = await Promise.all([
     getRedisCached("yarn-stock:table:spinning-movements", () => prisma.spinningYarnMovement.findMany({
-      where: { movementDate: { gte: stockStartDate } },
+      where: { movementDate: { gte: stockStartDate, lte: stockAsOfDate } },
       select: {
         movementType: true,
         movementDate: true,
@@ -678,6 +691,7 @@ const buildStockTable = async () => {
         deliveryForYd: 0,
         returnFromYd: 0,
         physicalBalance: null,
+        deliveryHistory: [],
       };
       rows.set(key, row);
     }
@@ -685,8 +699,18 @@ const buildStockTable = async () => {
   };
 
   const updateDate = (row: YarnStockRow, date: Date) => {
-    const formatted = toDateString(date);
+    const formatted = toDhakaDateString(date);
     if (!row.date || formatted < row.date) row.date = formatted;
+  };
+
+  // Same Bangladesh date + same type is added together
+  const addHistory = (row: YarnStockRow, date: Date, type: string, qty: number) => {
+    const day = toDhakaDateString(date);
+    const entry = row.deliveryHistory.find(
+      (h) => h.date === day && normalize(h.type) === normalize(type)
+    );
+    if (entry) entry.qty = round2(entry.qty + qty);
+    else row.deliveryHistory.push({ date: day, type: type.trim(), qty: round2(qty) });
   };
 
   // 1. Spinning Movements
@@ -698,6 +722,7 @@ const buildStockTable = async () => {
     else if (type === N_MOVEMENT.OUT) row.returnSpinning += num(m.movementQty);
 
     updateDate(row, m.movementDate);
+    addHistory(row, m.movementDate, m.movementType, num(m.movementQty));
     if (!row.composition) row.composition = clean(m.yarnPoItems?.composition);
   }
 
@@ -732,6 +757,7 @@ const buildStockTable = async () => {
       row.deliveredOnOpen += qty;
     }
 
+    addHistory(row, delivery.deliveryDate, delivery.deliveryType, qty);
     updateDate(row, delivery.deliveryDate);
   }
 
@@ -835,6 +861,7 @@ const buildStockTable = async () => {
         calculatedPhysicalBalance,
         noSpinningRecord: received === 0 && returnSpinning === 0,
         unresolved: !row.piNo || !row.lot || !row.yarnCount,
+        deliveryHistory: [...row.deliveryHistory].sort((a, b) => a.date.localeCompare(b.date)),
       };
     })
     .sort(
