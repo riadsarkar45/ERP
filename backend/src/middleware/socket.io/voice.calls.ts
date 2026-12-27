@@ -1,4 +1,4 @@
-import { randomUUID } from "crypto";
+import { createHmac, randomUUID } from "crypto";
 import type { Server, Socket } from "socket.io";
 import prisma from "../../database/prismaClient/prisma";
 import { verifyAccessToken } from "../../utils/auth/token.util";
@@ -80,11 +80,9 @@ function getIceServers(userId: string) {
   const turnSecret = process.env.TURN_SHARED_SECRET;
 
   if (turnUrl && turnSecret) {
-    const crypto = require("crypto") as typeof import("crypto");
     const ttl = Math.max(300, Number(process.env.TURN_CREDENTIAL_TTL_SECONDS) || 3600);
     const username = `${Math.floor(Date.now() / 1000) + ttl}:${userId}`;
-    const credential = crypto
-      .createHmac("sha1", turnSecret)
+    const credential = createHmac("sha1", turnSecret)
       .update(username)
       .digest("base64");
 
@@ -119,6 +117,11 @@ export function registerVoiceCallHandlers(socket: VoiceSocket, io: Server) {
     identityPromise ??= getAuthenticatedUser(socket);
     return identityPromise;
   };
+
+  socket.on("voice:register", async (callback: unknown) => {
+    const user = await identity();
+    ack(callback, user ? { success: true, user } : { success: false, message: "Authentication required" });
+  });
 
   socket.on("voice:config", async (callback: unknown) => {
     const user = await identity();
