@@ -297,8 +297,9 @@ model user {
   debitNotesApproved        debitNote[]                @relation("DebitNoteApprover")
   fixAssets                 fixAsset[]
 
-  createdDeliveries deliveries[] @relation("DeliveryCreatedBy")
-  checkedDeliveries deliveries[] @relation("DeliveryCheckedBy")
+  createdDeliveries deliveries[]       @relation("DeliveryCreatedBy")
+  checkedDeliveries deliveries[]       @relation("DeliveryCheckedBy")
+  rentalMcSuppliers rentalMcSupplier[]
 
   @@index([userName])
   @@index([userRole])
@@ -735,7 +736,6 @@ model FactoryMonthlyExpenseRemark {
   @@map("factory_monthly_expense_remarks")
 }
 
-
 model NeedleGroup {
   key       String @id @db.VarChar(20) // 'DB' | 'DC' | 'UY' | 'OTHERS'
   label     String // PLLAIN M/C, OVERLOCK M/C ...
@@ -813,9 +813,9 @@ model NeedleUsageLog {
 
 model ProfitLossEntry {
   id          Int      @id @default(autoincrement())
-  factory     String   // act | atl | mango | sm
-  month       String   // "2026-11"
-  particular  String   // "inc_sewing", "diesel", ...
+  factory     String // act | atl | mango | sm
+  month       String // "2026-11"
+  particular  String // "inc_sewing", "diesel", ...
   amount      Decimal? @db.Decimal(18, 2)
   remarks     String?
   updatedById String?
@@ -841,4 +841,14 @@ model ProfitLossHistory {
   entry ProfitLossEntry @relation(fields: [entryId], references: [id])
 
   @@index([entryId])
+}
+
+model rentalMcSupplier {
+  id        Int    @id @default(autoincrement())
+  machineId String
+  name      String
+  phoneNo   String
+  address   String
+  createdBy Int
+  user      user   @relation(fields: [createdBy], references: [id])
 }

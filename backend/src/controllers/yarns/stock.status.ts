@@ -135,7 +135,7 @@ type AssignmentResult = {
 // 3:30 PM Asia/Dhaka is 09:30 UTC. All stock movement and delivery
 // queries use this exact timestamp as their inclusive lower boundary.
 const getStockStartDate = async (): Promise<Date> => {
-  return new Date("2026-12-11T03:30:00.000Z");
+  return new Date("2026-12-11");
 };
 
 // End of today's date in Bangladesh, so a delivery dated today is always
@@ -146,17 +146,6 @@ const getStockAsOfDate = (): Date => {
   return date;
 };
 
-// --------------------------------------------------
-// HELPER: Assigned yarn (single source of truth for BOTH endpoints).
-// Uses the same rules as the lots / work order controller:
-//  1. Only knittingOrder and yarnDyeingOrder count (aop / dyeing never do).
-//  2. Cancelled work orders and compositions that are not ASSIGNED are ignored.
-//  3. Per job + style row, the EARLIEST knitting / yarn dyeing order decides the
-//     base type. Base type lines always count; a line of the other type counts
-//     only when its lot + yarn count is NOT already in the base order.
-//  4. A composition counts once: yarn color qty when colors carry qty,
-//     otherwise workOrderQty (never both).
-// --------------------------------------------------
 
 const lotCountKeyOf = (l: { lotNo: string; yarnCount: string }): string =>
   JSON.stringify([normalize(l.lotNo), normalize(l.yarnCount)]);

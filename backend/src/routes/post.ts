@@ -24,6 +24,7 @@ import { savePettyCashReport } from "../controllers/pettyCash/savePettyCash";
 import { getStyleCosting } from "../controllers/style-costing/styleCosting";
 import { saveMonthlyExpenses } from "../controllers/monthly.expenses/monthly.expenses";
 import { saveNeedleRecords } from "../controllers/nedlesRecord/needlesRecord";
+import { saveRentalMachineSuppliers } from "../controllers/audit/rentalMachine/rentalmachine.supplier";
 
 const router = express.Router();
 
@@ -82,6 +83,8 @@ router.post("/save-style-costing", getStyleCosting);
 router.post("/save-monthly-expenses", saveMonthlyExpenses)
 
 router.post("/save-needle-records", saveNeedleRecords)
+
+router.post("/save-rental-machine-supplier", authenticate, saveRentalMachineSuppliers)
 
 
 export default router;
