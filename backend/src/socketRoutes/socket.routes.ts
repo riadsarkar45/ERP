@@ -2,6 +2,7 @@ import { Socket } from "socket.io";
 import { handleYarnLotSelection, handleYarnLotClear, handleYarnLotDisconnect } from "../middleware/socket.io/handleYarnLotSelection";
 import { flushPendingNotifications, notify } from "../middleware/socket.io/notify";
 import { getIO } from "../middleware/socket.io/socket";
+import { registerVoiceCallHandlers } from "../middleware/socket.io/voice.calls";
 import { flushPendingAlerts } from "../middleware/socket.io/ipBlockAlert";
 import { getOnlineAndOfflineUsers, getOnlineUsers } from "../middleware/socket.io/get.online.offline.user";
 import {
@@ -19,6 +20,9 @@ export const initSocketRoutes = () => {
 
     io.on("connection", (socket: Socket<any, any, any, CustomSocketData>) => {
         console.log(`Socket connected: ${socket.id}`);
+
+        // Voice calling uses a separately authenticated identity; legacy socket events remain compatible.
+        registerVoiceCallHandlers(socket as any, io);
 
         const broadcastOnlineUsers = async () => {
             try {
