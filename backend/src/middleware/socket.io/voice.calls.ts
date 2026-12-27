@@ -296,6 +296,10 @@ export function registerVoiceCallHandlers(socket: VoiceSocket, io: Server) {
     if (!userId) return;
 
     const callId = activeCallByUser.get(userId);
-    if (callId) finishCall(io, callId, "disconnected");
+    if (!callId) return;
+    const call = calls.get(callId);
+    if (call && (call.callerSocketId === socket.id || call.recipientSocketId === socket.id)) {
+      finishCall(io, callId, "disconnected");
+    }
   });
 }
