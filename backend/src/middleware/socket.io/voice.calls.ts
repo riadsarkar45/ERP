@@ -267,11 +267,12 @@ export function registerVoiceCallHandlers(socket: VoiceSocket, io: Server) {
     ack(callback, { success: true });
   });
 
-  socket.on("disconnect", async () => {
-    const user = await identity();
-    if (!user) return;
+  socket.on("disconnect", () => {
+    // Do not perform a database lookup for sockets that never enabled voice calling.
+    const userId = socket.data.voiceUserId;
+    if (!userId) return;
 
-    const callId = activeCallByUser.get(user.id);
+    const callId = activeCallByUser.get(userId);
     if (callId) finishCall(io, callId, "disconnected");
   });
 }
