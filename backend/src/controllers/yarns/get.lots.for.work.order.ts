@@ -463,33 +463,75 @@ const resolveYarnComposition = (
     return list?.length === 1 ? list[0]! : "";
 };
 
+// "30/1", "30/1 CARD" and "30/1 CARDED" are matched as the same count
+const baseCount = (value: string) => {
+    const match = norm(value).match(/^\d+(\.\d+)?\s*\/\s*\d+/);
+
+    return match ? match[0].replace(/\s/g, "") : norm(value);
+};
+
+const stockKey = (piNo: string, lotNo: string, yarnCount: string) =>
+    JSON.stringify([norm(piNo), norm(lotNo), baseCount(yarnCount)]);
+
+const poolKeyOf = (lotNo: string, yarnCount: string) =>
+    JSON.stringify([norm(lotNo), baseCount(yarnCount)]);
+
 // -----------------------------------------------------------------------------
-// 1. RAW YARN ASSIGNED LINES
+// 1. RAW YARN RESERVATIONS
 //
-// Rules:
-// - Cancelled work orders do not reserve stock.
-// - Only ASSIGNED compositions reserve stock.
-// - The current work order is included in base-order identification.
-// - The current work order's own reservation is excluded while editing.
-// - Base lots are counted once per composition.
+// Only what is still to be delivered stays reserved:
+//   reserved = assigned qty - qty already delivered for that composition
+// The work order being edited reserves nothing.
 // -----------------------------------------------------------------------------
+
+// Same start as the yarn stock table
+const STOCK_START_DATE = new Date("2026-12-11");
+
+// End of today in Bangladesh (UTC+6)
+const getStockAsOfDate = (): Date => {
+    const date = new Date(Date.now() + 6 * 60 * 60 * 1000);
+    date.setUTCHours(23, 59, 59, 999);
+    return date;
+};
+
+const DELIVERY = {
+    TO_KNITTING: "yarn delivery",
+    FROM_KNITTING: "yarn return",
+    TO_YD: "yarn delivery for yarn dye",
+    FROM_YD: "yarn return from yarn dye",
+} as const;
+
+// A yarn color without its own count / PI uses the composition's
+const withColorDefaults = <T extends CompLike>(c: T): T => ({
+    ...c,
+    yarnColors: c.yarnColors.map((color) => ({
+        ...color,
+        yarnCount: isBlank(clean(color.yarnCount)) ? c.yarnCount : color.yarnCount,
+        piId: isBlank(clean(color.piId)) ? c.piId : color.piId,
+    })),
+});
 
 const getRawAssignedLines = async (
     excludeWorkOrderId: number | null,
-    lookup: PiLookup
+    lookup: PiLookup,
+    asOfDate: Date
 ): Promise<Line[]> => {
     const comps = await prisma.composition.findMany({
         where: {
             workOrder: {
-                orderType: {
-                    in: BASE_ORDER_TYPES,
-                },
+                orderType: { in: BASE_ORDER_TYPES },
                 ...cancelFilter(),
             },
         },
         select: {
             ...COMP_LINE_SELECT,
             status: true,
+            deliveries: {
+                where: {
+                    deliveryDate: { gte: STOCK_START_DATE, lte: asOfDate },
+                },
+                select: { deliveryQty: true, deliveryType: true },
+            },
             workOrder: {
                 select: {
                     id: true,
@@ -508,9 +550,7 @@ const getRawAssignedLines = async (
 
         const key = JSON.stringify([
             norm(c.workOrder.jobNo),
-            rowId === null
-                ? `wo:${c.workOrder.id}`
-                : rowId,
+            rowId === null ? `wo:${c.workOrder.id}` : rowId,
         ]);
 
         const list = byGroup.get(key) ?? [];
@@ -518,11 +558,16 @@ const getRawAssignedLines = async (
         byGroup.set(key, list);
     }
 
+    const resolvedLines = (c: (typeof comps)[number]): Line[] =>
+        toLines(withColorDefaults(c)).map((line) => ({
+            ...line,
+            piNo: resolvePi(line.piNo, line.lotNo, line.yarnCount, lookup),
+        }));
+
     const lines: Line[] = [];
 
     for (const groupComps of byGroup.values()) {
-        // Do NOT exclude the current work order here.
-        // It must remain available for base-order identification.
+        // The edited order stays here so the base type is identified correctly
         const baseType = findBaseOrderType(
             groupComps as unknown as JobComp[]
         );
@@ -532,51 +577,31 @@ const getRawAssignedLines = async (
         for (const c of groupComps) {
             if (c.workOrder.orderType !== baseType) continue;
 
-            for (const originalLine of toLines(c)) {
-                const line: Line = {
-                    ...originalLine,
-                    piNo: resolvePi(
-                        originalLine.piNo,
-                        originalLine.lotNo,
-                        originalLine.yarnCount,
-                        lookup
-                    ),
-                };
-
+            for (const line of resolvedLines(c)) {
                 baseKeys.add(lotCountKey(line));
             }
         }
 
         for (const c of groupComps) {
-            if (c.status !== ASSIGNED_STATUS) continue;
-
-            // Editing: release only this work order's own reservation.
-            if (
-                excludeWorkOrderId !== null &&
-                c.workOrder.id === excludeWorkOrderId
-            ) {
-                continue;
-            }
+            if (norm(c.status) !== norm(ASSIGNED_STATUS)) continue;
+            if (c.workOrder.id === excludeWorkOrderId) continue;
 
             const isBase = c.workOrder.orderType === baseType;
 
-            for (const originalLine of toLines(c)) {
-                const line: Line = {
-                    ...originalLine,
-                    piNo: resolvePi(
-                        originalLine.piNo,
-                        originalLine.lotNo,
-                        originalLine.yarnCount,
-                        lookup
-                    ),
-                };
+            let delivered = c.deliveries.reduce((sum, d) => {
+                const type = norm(d.deliveryType);
 
-                if (
-                    isBase ||
-                    !baseKeys.has(lotCountKey(line))
-                ) {
-                    lines.push(line);
-                }
+                return type === DELIVERY.TO_KNITTING || type === DELIVERY.TO_YD
+                    ? sum + Number(d.deliveryQty ?? 0)
+                    : sum;
+            }, 0);
+
+            for (const line of resolvedLines(c)) {
+                if (!isBase && baseKeys.has(lotCountKey(line))) continue;
+
+                const used = Math.min(line.qty, delivered);
+                delivered -= used;
+                lines.push({ ...line, qty: line.qty - used });
             }
         }
     }
@@ -586,6 +611,11 @@ const getRawAssignedLines = async (
 
 // -----------------------------------------------------------------------------
 // 2. RAW YARN INVENTORY
+//
+//   physical  = received - returned to spinning - delivered + returned from knitting
+//   available = physical - reserved
+// Dyed yarn (returned from dyeing) is not raw yarn and is never added.
+// While editing, the edited order's own deliveries are not deducted.
 // -----------------------------------------------------------------------------
 
 const getRawYarnInventory = async (
@@ -595,81 +625,118 @@ const getRawYarnInventory = async (
     data: RawYarnRow[];
     warnings: Warning[];
 }> => {
-    const [grouped, assignedLines] = await Promise.all([
-        prisma.spinningYarnMovement.groupBy({
-            by: [
-                "yarnPoItemsId",
-                "lotNo",
-                "yarnCount",
-                "movementType",
-            ],
+    const asOfDate = getStockAsOfDate();
+
+    const [movements, deliveries, assignedLines] = await Promise.all([
+        prisma.spinningYarnMovement.findMany({
             where: {
-                OR: [
-                    {
-                        movementType: {
-                            equals: MOVEMENT_TYPES.IN,
-                            mode: "insensitive",
-                        },
-                    },
-                    {
-                        movementType: {
-                            equals: MOVEMENT_TYPES.OUT,
-                            mode: "insensitive",
-                        },
-                    },
-                ],
-                yarnPoItemsId: {
-                    not: null,
-                },
+                movementDate: { gte: STOCK_START_DATE, lte: asOfDate },
             },
-            _sum: {
+            select: {
+                movementType: true,
                 movementQty: true,
+                lotNo: true,
+                yarnCount: true,
+                yarnPoItems: {
+                    select: {
+                        composition: true,
+                        yarnCount: true,
+                        yarnPo: { select: { piNo: true } },
+                    },
+                },
             },
         }),
 
-        getRawAssignedLines(
-            excludeWorkOrderId,
-            lookup
-        ),
+        prisma.deliveries.findMany({
+            where: {
+                deliveryDate: { gte: STOCK_START_DATE, lte: asOfDate },
+            },
+            select: {
+                yarnId: true,
+                piId: true,
+                lotNo: true,
+                yarnCount: true,
+                batchNo: true,
+                deliveryQty: true,
+                deliveryType: true,
+                composition: {
+                    select: {
+                        workOrderId: true,
+                        piId: true,
+                        lotNo: true,
+                        yarnCount: true,
+                        yarnColors: {
+                            select: { lotNo: true, yarnCount: true },
+                        },
+                    },
+                },
+            },
+        }),
+
+        getRawAssignedLines(excludeWorkOrderId, lookup, asOfDate),
     ]);
 
-    const itemIds = [
-        ...new Set(
-            grouped
-                .map((g) => g.yarnPoItemsId)
-                .filter((id): id is number => id !== null)
-        ),
-    ];
+    // Yarn dye deliveries keep lot / PI / count on the color booking
+    const isYarnDye = (type: unknown) =>
+        norm(type) === DELIVERY.TO_YD || norm(type) === DELIVERY.FROM_YD;
 
-    const items = itemIds.length
-        ? await prisma.yarnPoItems.findMany({
-              where: {
-                  id: { in: itemIds },
-              },
-              select: {
-                  id: true,
-                  composition: true,
-                  yarnPo: {
-                      select: {
-                          piNo: true,
-                      },
-                  },
-              },
+    const bookingIds = deliveries
+        .filter((d) => isYarnDye(d.deliveryType))
+        .map((d) => d.yarnId);
+
+    const bookings = bookingIds.length
+        ? await prisma.yarnColorBooking.findMany({
+              where: { id: { in: bookingIds } },
+              select: { id: true, lotNo: true, piId: true, yarnCount: true },
           })
         : [];
 
-    const piByItem = new Map<number, string>(
-        items.map((item) => [
-            item.id,
-            clean(item.yarnPo?.piNo),
-        ])
-    );
+    const bookingById = new Map(bookings.map((b) => [b.id, b]));
 
-    const compByItem = new Map<number, string>(
-        items.map((item) => [
-            item.id,
-            clean(item.composition),
-        ])
+    const first = (...values: unknown[]) =>
+        values.map(clean).find((v) => !isBlank(v)) ?? "";
+
+    const resolved = deliveries.map((d) => {
+        const comp = d.composition;
+        const booking = isYarnDye(d.deliveryType)
+            ? bookingById.get(d.yarnId)
+            : undefined;
+
+        const lotNo = first(booking?.lotNo, d.lotNo, comp?.lotNo);
+
+        const colorCount = comp?.yarnColors.find(
+            (color) => norm(color.lotNo) === norm(lotNo)
+        )?.yarnCount;
+
+        const yarnCount = first(
+            booking?.yarnCount,
+            d.yarnCount,
+            comp?.yarnCount,
+            colorCount
+        );
+
+        const piNo = resolvePi(
+            first(booking?.piId, d.piId, comp?.piId),
+            lotNo,
+            yarnCount,
+            lookup
+        );
+
+        return { d, piNo, lotNo, yarnCount };
+    });
+
+    // Batches that came back from dyeing
+    const batchKey = (lotNo: string, batchNo: unknown) =>
+        JSON.stringify([norm(lotNo), norm(batchNo)]);
+
+    const dyedBatches = new Set(
+        resolved
+            .filter(
+                ({ d }) =>
+                    norm(d.deliveryType) === DELIVERY.FROM_YD &&
+                    !isBlank(clean(d.batchNo))
+            )
+            .map(({ d, lotNo }) => batchKey(lotNo, d.batchNo))
     );
 
     type Balance = {
@@ -682,50 +749,81 @@ const getRawYarnInventory = async (
 
     const balances = new Map<string, Balance>();
 
-    const isReceived = (type: unknown) =>
-        norm(type) === norm(MOVEMENT_TYPES.IN);
+    const addStock = (
+        piNo: string,
+        lotNo: string,
+        yarnCount: string,
+        yarnComposition: string,
+        qty: number
+    ) => {
+        const key = stockKey(piNo, lotNo, yarnCount);
 
-    for (const g of grouped) {
-        if (g.yarnPoItemsId === null) continue;
+        const current = balances.get(key) ?? {
+            piNo,
+            lotNo,
+            yarnCount,
+            yarnComposition: "",
+            physicalQuantity: 0,
+        };
 
-        const piNo = piByItem.get(g.yarnPoItemsId) ?? "";
+        current.physicalQuantity += qty;
+        current.yarnComposition ||= yarnComposition;
+        balances.set(key, current);
+    };
 
-        const rawComp = compByItem.get(g.yarnPoItemsId) ?? "";
-        const yarnComposition = isBlank(rawComp) ? "" : rawComp;
+    for (const m of movements) {
+        const type = norm(m.movementType);
+        const qty = Number(m.movementQty ?? 0);
 
-        const lotNo = clean(g.lotNo);
-        const yarnCount = clean(g.yarnCount);
+        const sign =
+            type === norm(MOVEMENT_TYPES.IN)
+                ? 1
+                : type === norm(MOVEMENT_TYPES.OUT)
+                  ? -1
+                  : 0;
 
-        if (isBlank(lotNo) || isBlank(yarnCount)) continue;
+        const lotNo = first(m.lotNo);
+        const yarnCount = first(m.yarnCount, m.yarnPoItems?.yarnCount);
 
-        const key = JSON.stringify([
-            norm(piNo),
-            norm(lotNo),
-            norm(yarnCount),
-        ]);
+        if (!sign || !lotNo || !yarnCount) continue;
 
-        const qty = Number(g._sum.movementQty ?? 0);
+        addStock(
+            first(m.yarnPoItems?.yarnPo?.piNo),
+            lotNo,
+            yarnCount,
+            first(m.yarnPoItems?.composition),
+            sign * qty
+        );
+    }
 
-        const signed = isReceived(g.movementType)
-            ? qty
-            : -qty;
+    // Delivered without a PI: taken from the same lot + count
+    const poolDelivered = new Map<string, number>();
 
-        const current = balances.get(key);
+    for (const { d, piNo, lotNo, yarnCount } of resolved) {
+        const type = norm(d.deliveryType);
 
-        if (current) {
-            current.physicalQuantity += signed;
+        const sign =
+            type === DELIVERY.TO_KNITTING || type === DELIVERY.TO_YD
+                ? -1
+                : type === DELIVERY.FROM_KNITTING
+                  ? 1
+                  : 0;
 
-            if (!current.yarnComposition) {
-                current.yarnComposition = yarnComposition;
-            }
+        if (!sign || !lotNo || !yarnCount) continue;
+        if (d.composition && d.composition.workOrderId === excludeWorkOrderId) continue;
+
+        // Dyed yarn going to / coming from knitting is not raw stock
+        if (type !== DELIVERY.TO_YD && dyedBatches.has(batchKey(lotNo, d.batchNo))) {
+            continue;
+        }
+
+        const qty = Number(d.deliveryQty ?? 0);
+
+        if (piNo) {
+            addStock(piNo, lotNo, yarnCount, "", sign * qty);
         } else {
-            balances.set(key, {
-                piNo,
-                lotNo,
-                yarnCount,
-                yarnComposition,
-                physicalQuantity: signed,
-            });
+            const key = poolKeyOf(lotNo, yarnCount);
+            poolDelivered.set(key, (poolDelivered.get(key) ?? 0) - sign * qty);
         }
     }
 
@@ -735,53 +833,15 @@ const getRawYarnInventory = async (
     const exactAssigned = new Map<string, number>();
     const poolAssigned = new Map<string, number>();
 
-    const addAssigned = (line: Line) => {
-        const lotNo = clean(line.lotNo);
-        const yarnCount = clean(line.yarnCount);
-        const qty = Number(line.qty);
-
-        if (
-            !Number.isFinite(qty) ||
-            qty <= 0 ||
-            isBlank(lotNo) ||
-            isBlank(yarnCount)
-        ) {
-            return;
-        }
-
-        const piNo = resolvePi(
-            line.piNo,
-            lotNo,
-            yarnCount,
-            lookup
-        );
-
-        if (!isBlank(piNo)) {
-            const key = JSON.stringify([
-                norm(piNo),
-                norm(lotNo),
-                norm(yarnCount),
-            ]);
-
-            exactAssigned.set(
-                key,
-                (exactAssigned.get(key) ?? 0) + qty
-            );
-        } else {
-            const key = JSON.stringify([
-                norm(lotNo),
-                norm(yarnCount),
-            ]);
-
-            poolAssigned.set(
-                key,
-                (poolAssigned.get(key) ?? 0) + qty
-            );
-        }
-    };
-
     for (const line of assignedLines) {
-        addAssigned(line);
+        if (line.qty <= 0 || !line.lotNo || !line.yarnCount) continue;
+
+        const map = line.piNo ? exactAssigned : poolAssigned;
+        const key = line.piNo
+            ? stockKey(line.piNo, line.lotNo, line.yarnCount)
+            : poolKeyOf(line.lotNo, line.yarnCount);
+
+        map.set(key, (map.get(key) ?? 0) + line.qty);
     }
 
     const sortedEntries = Array.from(balances.entries()).sort(
@@ -791,94 +851,66 @@ const getRawYarnInventory = async (
             a.piNo.localeCompare(b.piNo)
     );
 
+    // Total shortage of each lot + count, from ALL PIs:
+    // over-delivered / over-assigned PIs and records without a PI
+    const shortage = new Map<string, number>();
+
+    const addShortage = (key: string, qty: number) => {
+        if (qty > 0) shortage.set(key, (shortage.get(key) ?? 0) + qty);
+    };
+
+    for (const [key, qty] of poolDelivered) addShortage(key, qty);
+    for (const [key, qty] of poolAssigned) addShortage(key, qty);
+
+    const rows = sortedEntries.map(([key, b]) => {
+        const reserved = exactAssigned.get(key) ?? 0;
+        const free = b.physicalQuantity - reserved;
+
+        exactAssigned.delete(key);
+        addShortage(poolKeyOf(b.lotNo, b.yarnCount), -free);
+
+        return { ...b, available: Math.max(free, 0) };
+    });
+
+    // Reservations that have no stock row at all
+    for (const [key, qty] of exactAssigned) {
+        const [, lot, count] = JSON.parse(key) as string[];
+        addShortage(JSON.stringify([lot, count]), qty);
+    }
+
     const data: RawYarnRow[] = [];
     const warnings: Warning[] = [];
 
-    for (const [exactKey, b] of sortedEntries) {
-        const poolKey = JSON.stringify([
-            norm(b.lotNo),
-            norm(b.yarnCount),
-        ]);
+    for (const row of rows) {
+        const key = poolKeyOf(row.lotNo, row.yarnCount);
 
-        const physical = b.physicalQuantity;
-        let available = Math.max(physical, 0);
-        let assigned = 0;
+        // The lot's shortage is taken from the PIs that still show stock
+        const take = Math.min(shortage.get(key) ?? 0, row.available);
 
-        const exact = exactAssigned.get(exactKey) ?? 0;
-        const exactUsed = Math.min(exact, available);
-
-        assigned += exactUsed;
-        available -= exactUsed;
-
-        exactAssigned.set(
-            exactKey,
-            Math.max(exact - exactUsed, 0)
-        );
-
-        const pool = poolAssigned.get(poolKey) ?? 0;
-
-        if (pool > 0 && available > 0) {
-            const poolUsed = Math.min(pool, available);
-
-            assigned += poolUsed;
-            available -= poolUsed;
-
-            poolAssigned.set(
-                poolKey,
-                Math.max(pool - poolUsed, 0)
-            );
+        if (take > 0) {
+            row.available -= take;
+            shortage.set(key, shortage.get(key)! - take);
         }
 
-        if (physical < -EPSILON) {
-            warnings.push({
-                type: "NEGATIVE_PHYSICAL_STOCK",
-                key: [
-                    b.piNo,
-                    b.lotNo,
-                    b.yarnCount,
-                ],
-                quantity: round3(Math.abs(physical)),
-            });
-        }
-
-        if (isBlank(b.piNo)) {
-            warnings.push({
-                type: "STOCK_WITHOUT_PI",
-                key: [
-                    b.lotNo,
-                    b.yarnCount,
-                ],
-                quantity: round3(Math.max(physical, 0)),
-            });
-        }
-
-        if (available > EPSILON) {
+        if (row.available > EPSILON) {
             data.push({
-                piNo: b.piNo,
-                lotNo: b.lotNo,
-                yarnCount: b.yarnCount,
-                yarnComposition: b.yarnComposition,
-                physicalQuantity: round3(physical),
-                assignedQuantity: round3(assigned),
-                totalQuantity: round3(available),
+                piNo: row.piNo,
+                lotNo: row.lotNo,
+                yarnCount: row.yarnCount,
+                yarnComposition: row.yarnComposition,
+                physicalQuantity: round3(row.physicalQuantity),
+                assignedQuantity: round3(
+                    Math.max(row.physicalQuantity - row.available, 0)
+                ),
+                totalQuantity: round3(row.available),
             });
         }
     }
 
-    for (const [key, qty] of exactAssigned) {
+    for (const [key, qty] of shortage) {
         if (qty > EPSILON) {
             warnings.push({
-                type: "ASSIGNED_EXCEEDS_OR_NO_MATCHING_STOCK",
-                key: JSON.parse(key),
-                quantity: round3(qty),
-            });
-        }
-    }
-
-    for (const [key, qty] of poolAssigned) {
-        if (qty > EPSILON) {
-            warnings.push({
-                type: "ASSIGNED_WITHOUT_PI_EXCEEDS_STOCK",
+                type: "LOT_STOCK_SHORTAGE",
                 key: JSON.parse(key),
                 quantity: round3(qty),
             });
@@ -892,7 +924,7 @@ const getRawYarnInventory = async (
 };
 
 // -----------------------------------------------------------------------------
-// 3. YARN DYEING LOTS
+// 2. YARN DYEING LOTS
 //
 // Source: yarnColorBooking of active Yarn Dyeing work orders.
 // This is separate from Finish Received delivery batches.
@@ -1115,7 +1147,7 @@ const getYarnDyeingLots = async (
 };
 
 // -----------------------------------------------------------------------------
-// 4. YARN DYEING FINISH RECEIVED BATCHES
+// 3. YARN DYEING FINISH RECEIVED BATCHES
 //
 // IMPORTANT:
 // Batch number is read from deliveries.batchNo ONLY.
@@ -1302,7 +1334,7 @@ const getYdFinishBatches = async (
 };
 
 // -----------------------------------------------------------------------------
-// 5. JOB LOTS
+// 4. JOB LOTS
 //
 // workOrderQuantity is counted ONCE per style row: only the order type that owns
 // the quantity (the earliest knitting / yarn dyeing order, otherwise the
@@ -1495,7 +1527,7 @@ const getJobLots = async (
 };
 
 // -----------------------------------------------------------------------------
-// 6. JOB CONTEXT - PER COMPOSITION
+// 5. JOB CONTEXT - PER COMPOSITION
 //
 // Cancelled work orders are excluded from base identification.
 // The current work order is NOT excluded from base identification.
@@ -1833,7 +1865,7 @@ const getJobContext = async (
 };
 
 // -----------------------------------------------------------------------------
-// 7. INVENTORY MERGE / PI RESOLUTION
+// 6. INVENTORY MERGE / PI RESOLUTION
 // -----------------------------------------------------------------------------
 
 const mergeInventory = (
@@ -1936,7 +1968,7 @@ const buildPrefill = (
 };
 
 // -----------------------------------------------------------------------------
-// 8. CONTROLLER
+// 7. CONTROLLER
 // GET /api/lots-work-orders/:orderType?jobNo=...&excludeWorkOrderId=...
 // -----------------------------------------------------------------------------
 
@@ -2012,10 +2044,7 @@ export const getLotsAndYarnCounts = async (
             ydBatchResult,
             jobLots,
         ] = await Promise.all([
-            getRawYarnInventory(
-                excludeWorkOrderId,
-                lookup
-            ),
+            getRawYarnInventory(excludeWorkOrderId, lookup),
 
             wantsYdLots
                 ? getYarnDyeingLots(
