@@ -31,6 +31,7 @@ const ALLOWED_TYPES = new Set([
     "Yarn Received From Yarn Dye",
     FINISH_RECEIVED,
     "Finish Return",
+    "Grey Received"
 ]);
 
 const MAX_ITEMS = 100;
