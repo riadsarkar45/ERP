@@ -13,6 +13,8 @@ type VoiceCall = {
   id: string;
   callerId: string;
   recipientId: string;
+  callerSocketId: string;
+  recipientSocketId?: string;
   caller: VoiceUser;
   recipient: VoiceUser;
   timer: ReturnType<typeof setTimeout>;
@@ -29,6 +31,7 @@ type VoiceSocket = Socket & {
 
 const calls = new Map<string, VoiceCall>();
 const activeCallByUser = new Map<string, string>();
+const startingCallByUser = new Set<string>();
 
 const userRoom = (userId: string) => `voice:user:${userId}`;
 
@@ -138,57 +141,71 @@ export function registerVoiceCallHandlers(socket: VoiceSocket, io: Server) {
       return ack(callback, { success: false, message: "Invalid recipient" });
     }
 
-    if (activeCallByUser.has(caller.id)) {
-      return ack(callback, { success: false, message: "You are already in a call" });
+    if (
+      activeCallByUser.has(caller.id) ||
+      activeCallByUser.has(recipientId) ||
+      startingCallByUser.has(caller.id) ||
+      startingCallByUser.has(recipientId)
+    ) {
+      return ack(callback, { success: false, message: "You or this employee are already starting or in a call" });
     }
 
-    if (activeCallByUser.has(recipientId)) {
-      return ack(callback, { success: false, message: "This employee is already in a call" });
+    // Reserve both identities while database and presence checks are in flight.
+    startingCallByUser.add(caller.id);
+    startingCallByUser.add(recipientId);
+
+    try {
+      const recipient = await prisma.user.findUnique({
+        where: { id: Number(recipientId) },
+        select: { id: true, name: true, designation: true, isActive: true },
+      });
+
+      if (!recipient || !recipient.isActive) {
+        return ack(callback, { success: false, message: "Employee is unavailable" });
+      }
+
+      const recipientSockets = await io.in(userRoom(recipientId)).fetchSockets();
+      if (recipientSockets.length === 0) {
+        return ack(callback, { success: false, message: "Employee is offline" });
+      }
+
+      const callId = randomUUID();
+      const recipientIdentity: VoiceUser = {
+        id: String(recipient.id),
+        name: recipient.name,
+        designation: recipient.designation || "Employee",
+      };
+
+      const timer = setTimeout(() => finishCall(io, callId, "no-answer"), 30_000);
+      const call: VoiceCall = {
+        id: callId,
+        callerId: caller.id,
+        recipientId,
+        callerSocketId: socket.id,
+        caller,
+        recipient: recipientIdentity,
+        timer,
+        createdAt: Date.now(),
+      };
+
+      calls.set(callId, call);
+      activeCallByUser.set(caller.id, callId);
+      activeCallByUser.set(recipientId, callId);
+
+      io.to(userRoom(recipientId)).emit("voice:call:incoming", {
+        callId,
+        caller,
+        createdAt: call.createdAt,
+      });
+
+      ack(callback, { success: true, callId, recipient: recipientIdentity });
+    } catch (error) {
+      console.error("[Voice] Could not start call:", error);
+      ack(callback, { success: false, message: "Could not start the call" });
+    } finally {
+      startingCallByUser.delete(caller.id);
+      startingCallByUser.delete(recipientId);
     }
-
-    const recipient = await prisma.user.findUnique({
-      where: { id: Number(recipientId) },
-      select: { id: true, name: true, designation: true, isActive: true },
-    });
-
-    if (!recipient || !recipient.isActive) {
-      return ack(callback, { success: false, message: "Employee is unavailable" });
-    }
-
-    const recipientSockets = await io.in(userRoom(recipientId)).fetchSockets();
-    if (recipientSockets.length === 0) {
-      return ack(callback, { success: false, message: "Employee is offline" });
-    }
-
-    const callId = randomUUID();
-    const recipientIdentity: VoiceUser = {
-      id: String(recipient.id),
-      name: recipient.name,
-      designation: recipient.designation || "Employee",
-    };
-
-    const timer = setTimeout(() => finishCall(io, callId, "no-answer"), 30_000);
-    const call: VoiceCall = {
-      id: callId,
-      callerId: caller.id,
-      recipientId,
-      caller,
-      recipient: recipientIdentity,
-      timer,
-      createdAt: Date.now(),
-    };
-
-    calls.set(callId, call);
-    activeCallByUser.set(caller.id, callId);
-    activeCallByUser.set(recipientId, callId);
-
-    io.to(userRoom(recipientId)).emit("voice:call:incoming", {
-      callId,
-      caller,
-      createdAt: call.createdAt,
-    });
-
-    ack(callback, { success: true, callId, recipient: recipientIdentity });
   });
 
   socket.on("voice:call:accept", async (payload: { callId?: string }, callback: unknown) => {
@@ -200,6 +217,10 @@ export function registerVoiceCallHandlers(socket: VoiceSocket, io: Server) {
       return ack(callback, { success: false, message: "Call is no longer available" });
     }
 
+    if (call.recipientSocketId && call.recipientSocketId !== socket.id) {
+      return ack(callback, { success: false, message: "This call was already answered on another device" });
+    }
+    call.recipientSocketId = socket.id;
     clearTimeout(call.timer);
     io.to(userRoom(call.callerId)).emit("voice:call:accepted", {
       callId: call.id,
@@ -238,6 +259,8 @@ export function registerVoiceCallHandlers(socket: VoiceSocket, io: Server) {
     if (
       !call ||
       (call.callerId !== user.id && call.recipientId !== user.id) ||
+      (user.id === call.callerId && socket.id !== call.callerSocketId) ||
+      (user.id === call.recipientId && call.recipientSocketId !== socket.id) ||
       (toUserId !== call.callerId && toUserId !== call.recipientId) ||
       toUserId === user.id ||
       !payload?.signal ||
