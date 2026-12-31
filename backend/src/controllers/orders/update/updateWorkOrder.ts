@@ -20,15 +20,8 @@ export const updateWorkOrder = async (req: Request, res: Response) => {
                     id: true,
                     factoryName: true,
                     compositions: {
-                        select: {
-                            id: true,
-                            workOrderQty: true,
-                            lotNo: true,
-                            yarnCount: true,
-                            stichLength: true,
-                            piId: true,
-                            unitePrice: true,
-                            machineDia: true,
+                        // include returns every composition column (color, composition, finish dia etc.)
+                        include: {
                             ...orderType === "yarnDyeingOrder" && {
                                 yarnColors: {
                                     select: {
@@ -75,6 +68,8 @@ export const reviseWorkOrderData = async (req: Request, res: Response) => {
         factoryName,
         revisedRemarks,
         compositions = [],
+        deletedCompositionIds = [],
+        deletedYarnColorIds = [],
     } = req.body;
 
     if (!workOrderId || !orderType) {
@@ -135,11 +130,54 @@ export const reviseWorkOrderData = async (req: Request, res: Response) => {
                     });
                 }
 
+                // Delete lots. Blocked when deliveries / challans exist,
+                // because deleting a composition also deletes its deliveries (cascade)
+                if (deletedCompositionIds.length > 0) {
+                    const ids = deletedCompositionIds.map(Number);
+
+                    const targets = await tx.composition.findMany({
+                        where: { id: { in: ids }, workOrderId: workOrder.id },
+                        select: { _count: { select: { deliveries: true, challans: true } } },
+                    });
+
+                    if (targets.some((t) => t._count.deliveries > 0 || t._count.challans > 0)) {
+                        throw new Error("Cannot delete: this lot already has deliveries or challans");
+                    }
+
+                    await tx.composition.deleteMany({
+                        where: { id: { in: ids }, workOrderId: workOrder.id },
+                    });
+                }
+
+                // Delete yarn dyeing color lots (same rule, checked on their composition)
+                if (deletedYarnColorIds.length > 0) {
+                    const where = {
+                        id: { in: deletedYarnColorIds.map(Number) },
+                        composition: { workOrderId: workOrder.id },
+                    };
+
+                    const targets = await tx.yarnColorBooking.findMany({
+                        where,
+                        select: {
+                            composition: {
+                                select: { _count: { select: { deliveries: true, challans: true } } },
+                            },
+                        },
+                    });
+
+                    if (targets.some((t) => t.composition._count.deliveries > 0 || t.composition._count.challans > 0)) {
+                        throw new Error("Cannot delete: this lot already has deliveries or challans");
+                    }
+
+                    await tx.yarnColorBooking.deleteMany({ where });
+                }
+
                 // Process every composition
                 for (const composition of compositions) {
                     const {
                         id: compositionId,
                         yarnColors = [],
+                        sourceId,
                         ...compositionData
                     } = composition;
 
@@ -176,11 +214,26 @@ export const reviseWorkOrderData = async (req: Request, res: Response) => {
                         });
                     } else {
                         // Create new composition
+                        // "Add Another Lot": read the details from the original line
+                        const source = sourceId != null
+                            ? await tx.composition.findFirst({
+                                where: { id: Number(sourceId), workOrderId: workOrder.id },
+                                select: {
+                                    composition: true,
+                                    color: true,
+                                    styleRequirementRowId: true,
+                                    ydBatch: true,
+                                    yarnComposition: true,
+                                },
+                            })
+                            : null;
+
                         savedComposition = await tx.composition.create({
                             data: {
                                 ...data,
                                 composition: data.composition ?? "NULL",
                                 color: data.color ?? "NULL",
+                                ...source,
                                 orderQty: Number(data.orderQty ?? 0),
                                 unitePrice: Number(data.unitePrice ?? 0),
                                 workOrderQty: Number(data.workOrderQty ?? 0),
@@ -279,7 +332,9 @@ export const reviseWorkOrderData = async (req: Request, res: Response) => {
             error.message === "Work order not found" ||
             error.message === "Invalid work order ID";
 
-        return res.status(isNotFound ? 404 : 500).send({
+        const isBlocked = error.message?.startsWith("Cannot delete");
+
+        return res.status(isNotFound ? 404 : isBlocked ? 400 : 500).send({
             message: error.message || "Work order update failed",
             type: "error",
         });

@@ -1,6 +1,7 @@
 import jwt from "jsonwebtoken";
 import crypto from "crypto";
-
+import dotenv from "dotenv";
+dotenv.config();
 const ACCESS_TOKEN_SECRET = process.env.JWT_ACCESS_SECRET as string;
 const ACCESS_TOKEN_TTL = "15m";
 const REFRESH_TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
