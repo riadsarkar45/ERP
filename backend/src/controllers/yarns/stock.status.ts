@@ -23,9 +23,6 @@ const WORK_ORDER_TYPES = {
 
 const ASSIGNED_STATUS = "ASSIGNED";
 
-// --------------------------------------------------
-// HELPERS
-// --------------------------------------------------
 
 const round2 = (value: number): number =>
   Math.round((value + Number.EPSILON) * 100) / 100;
@@ -127,9 +124,6 @@ type AssignmentResult = {
   recentQty: number; // qty from work orders created since the stock start
 };
 
-// --------------------------------------------------
-// HELPER: Get Stock Start Date
-// --------------------------------------------------
 
 // Fixed baseline: 11 December 2026, 3:30 PM Bangladesh time (UTC+6).
 // 3:30 PM Asia/Dhaka is 09:30 UTC. All stock movement and delivery
@@ -397,7 +391,6 @@ export const stockStatus = async (req: Request, res: Response) => {
 };
 
 
-// --------------------------------------------------
 // ENDPOINT: Yarn Stock Table
 //
 // Every spinning movement and every yarn delivery is included, so the sum of
@@ -407,7 +400,6 @@ export const stockStatus = async (req: Request, res: Response) => {
 //
 // assignQty in each row is assigned qty minus delivered qty (per lot, never below 0).
 // deliveryHistory lists date-wise qty per spinning movement type and delivery type.
-// --------------------------------------------------
 
 const buildStockTable = async () => {
   const stockStartDate = await getStockStartDate();
@@ -480,10 +472,6 @@ const buildStockTable = async () => {
     (delivery as any).deliveryDate = new Date((delivery as any).deliveryDate);
   }
 
-  // --------------------------------------------------
-  // YARN DYE: lot / PI / count live on the yarn color booking
-  // (deliveries.yarnId = YarnColorBooking.id)
-  // --------------------------------------------------
 
   const isYarnDye = (deliveryType: string): boolean => {
     const type = normalize(deliveryType);
@@ -504,10 +492,6 @@ const buildStockTable = async () => {
   const movementCount = (m: (typeof movements)[number]): string =>
     clean(m.yarnCount) || clean(m.yarnPoItems?.yarnCount);
 
-  // --------------------------------------------------
-  // KNOWN (PI, count) COMBINATIONS PER LOT - used to complete missing PI / count
-  // only when exactly ONE combination exists for the lot.
-  // --------------------------------------------------
 
   const lotIndex = new Map<string, Map<string, { piNo: string; yarnCount: string }>>();
   const registerCombo = (piNo: string, lotNo: string, yarnCount: string) => {
@@ -534,9 +518,6 @@ const buildStockTable = async () => {
 
   movements.forEach((m) => registerCombo(clean(m.yarnPoItems?.yarnPo?.piNo), clean(m.lotNo), movementCount(m)));
 
-  // --------------------------------------------------
-  // ASSIGNMENTS: complete missing PI / count, then merge identical keys
-  // --------------------------------------------------
 
   const assignedByKey = new Map<string, AssignmentLine>();
   for (const line of assignment.lines) {
@@ -561,9 +542,6 @@ const buildStockTable = async () => {
     if (a.piNo && a.yarnCount) registerCombo(a.piNo, a.lotNo, a.yarnCount);
   });
 
-  // --------------------------------------------------
-  // DELIVERY RESOLUTION
-  // --------------------------------------------------
 
   const resolvedDeliveries = deliveries.map((delivery) => {
     const comp = delivery.composition;
@@ -610,9 +588,6 @@ const buildStockTable = async () => {
     .filter((item) => !item.piNo || !item.lotNo || !item.yarnCount)
     .map((item) => item.delivery.id);
 
-  // --------------------------------------------------
-  // PI METADATA
-  // --------------------------------------------------
 
   const piNumbers = new Set<string>();
   movements.forEach((m) => {
@@ -648,11 +623,6 @@ const buildStockTable = async () => {
       supplierName: clean(pi.supplierName),
     });
   });
-
-  // --------------------------------------------------
-  // ROW BUILDING
-  // --------------------------------------------------
-
   const rows = new Map<string, YarnStockRow>();
 
   const getRow = (piNo: string, lotNo: string, yarnCount: string, batchNo = ""): YarnStockRow => {
