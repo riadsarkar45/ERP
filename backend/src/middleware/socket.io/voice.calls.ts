@@ -223,8 +223,12 @@ export function registerVoiceCallHandlers(socket: VoiceSocket, io: Server) {
     const user = await currentUser();
     const call = calls.get(String(payload?.callId ?? ""));
     if (!user || !call || call.hostId !== user.id) return respond(callback, { success: false, message: "Only the call host can invite employees" });
-    const ids = [...new Set((payload?.userIds ?? []).map(String))].filter((id) => !call.participants.has(id));
-    if (!ids.length || call.participants.size + ids.length > MAX_PARTICIPANTS) {
+    const ids = [...new Set((payload?.userIds ?? []).map(String))].filter((id) => {
+      const existing = call.participants.get(id);
+      return !existing || existing.status === "left" || existing.status === "declined";
+    });
+    const activeCount = [...call.participants.values()].filter((p) => p.status === "joined" || p.status === "invited").length;
+    if (!ids.length || activeCount + ids.length > MAX_PARTICIPANTS) {
       return respond(callback, { success: false, message: `A call supports up to ${MAX_PARTICIPANTS} participants` });
     }
     if (ids.some((id) => activeCallByUser.has(id) || startingCallByUser.has(id))) {
