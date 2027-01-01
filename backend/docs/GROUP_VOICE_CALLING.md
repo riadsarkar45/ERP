@@ -25,5 +25,10 @@ The shared secret remains server-side; the handler returns time-limited HMAC cre
 ## Event contract
 `voice:register`, `voice:config`, `voice:call:start`, `voice:call:incoming`, `voice:call:accept`, `voice:call:accepted`, `voice:call:decline`, `voice:call:invite`, `voice:call:participant-joined`, `voice:call:participant-left`, `voice:call:participants-updated`, `voice:call:signal`, `voice:call:cancel-invite`, `voice:call:end`, `voice:call:ended`.
 
+## Background delivery constraint — no third-party push provider
+The requested architecture must not depend on Firebase, Expo Push, OneSignal, or another hosted push provider. This backend currently delivers invitations only through live Socket.IO user rooms; it cannot wake a disconnected mobile app. The current `voice:call:start` handler also rejects invitees without a live Socket.IO connection.
+
+A self-hosted Android implementation would require a native foreground service in the mobile app that maintains an authenticated backend connection while the app is backgrounded, plus a native notification UI. This is best-effort and cannot survive Android force-stop reliably. iOS cannot provide reliable wake-up for a terminated app using only an app-owned socket; Apple's VoIP push infrastructure is required for that behavior.
+
 ## Validation still required
 Run the backend TypeScript build and integration tests, then test Android-to-Android and Android-to-desktop full-duplex audio on real networks with TURN enabled. Verify invite acceptance/rejection races, host departure, participant departure, token expiry, socket reconnect, and server restart behavior.
