@@ -288,7 +288,13 @@ export function registerVoiceCallHandlers(socket: VoiceSocket, io: Server) {
     call.participants.get(id)!.status = "left";
     activeCallByUser.delete(id);
     io.to(userRoom(id)).emit("voice:call:ended", { callId: call.id, reason: "invite-cancelled" });
-    notifyCall(io, call, "voice:call:participants-updated", snapshot(call));
+    const joined = [...call.participants.values()].filter((p) => p.status === "joined");
+    const pending = [...call.participants.values()].some((p) => p.status === "invited");
+    if (joined.length < 2 && !pending) endCall(io, call, "invite-cancelled");
+    else {
+      scheduleInviteTimeout(io, call);
+      notifyCall(io, call, "voice:call:participants-updated", snapshot(call));
+    }
     respond(callback, { success: true });
   });
 
