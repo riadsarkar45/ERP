@@ -80,6 +80,23 @@ function iceServers(userId: string) {
 function notifyCall(io: Server, call: VoiceCall, event: string, payload: Record<string, unknown>) {
   for (const id of call.participants.keys()) io.to(userRoom(id)).emit(event, payload);
 }
+function scheduleInviteTimeout(io: Server, call: VoiceCall) {
+  clearTimeout(call.timer);
+  const pending = [...call.participants.values()].some((p) => p.status === "invited");
+  if (!pending) return;
+  call.timer = setTimeout(() => {
+    for (const [id, participant] of call.participants) {
+      if (participant.status !== "invited") continue;
+      participant.status = "left";
+      if (activeCallByUser.get(id) === call.id) activeCallByUser.delete(id);
+      io.to(userRoom(id)).emit("voice:call:ended", { callId: call.id, reason: "invite-timeout" });
+    }
+    const joined = [...call.participants.values()].filter((p) => p.status === "joined");
+    if (joined.length < 2) endCall(io, call, "invite-timeout");
+    else notifyCall(io, call, "voice:call:participants-updated", snapshot(call));
+  }, 60_000);
+}
+
 function endCall(io: Server, call: VoiceCall, reason: string) {
   clearTimeout(call.timer);
   calls.delete(call.id);
@@ -155,9 +172,10 @@ export function registerVoiceCallHandlers(socket: VoiceSocket, io: Server) {
       for (const user of users) participants.set(user.id, { user, status: "invited", invitedAt: now });
       const call: VoiceCall = {
         id: randomUUID(), hostId: host.id, participants, createdAt: now,
-        timer: setTimeout(() => endCall(io, call, "invite-timeout"), 60_000),
+        timer: setTimeout(() => undefined, 60_000),
       };
       calls.set(call.id, call);
+      scheduleInviteTimeout(io, call);
       for (const id of participants.keys()) activeCallByUser.set(id, call.id);
       for (const user of users) {
         io.to(userRoom(user.id)).emit("voice:call:incoming", {
@@ -183,7 +201,7 @@ export function registerVoiceCallHandlers(socket: VoiceSocket, io: Server) {
     participant.status = "joined";
     participant.socketId = socket.id;
     participant.joinedAt = Date.now();
-    clearTimeout(call.timer);
+    scheduleInviteTimeout(io, call);
     notifyCall(io, call, "voice:call:accepted", { callId: call.id, participant: user, participants: snapshot(call).participants });
     notifyCall(io, call, "voice:call:participant-joined", { callId: call.id, participant: user, participants: snapshot(call).participants });
     respond(callback, { success: true, ...snapshot(call) });
@@ -197,6 +215,7 @@ export function registerVoiceCallHandlers(socket: VoiceSocket, io: Server) {
       return respond(callback, { success: false, message: "Invitation not found" });
     }
     removeParticipant(io, call, user.id, "declined");
+    if (calls.has(call.id)) scheduleInviteTimeout(io, call);
     respond(callback, { success: true });
   });
 
@@ -229,6 +248,7 @@ export function registerVoiceCallHandlers(socket: VoiceSocket, io: Server) {
           createdAt: call.createdAt, participants: snapshot(call).participants,
         });
       }
+      scheduleInviteTimeout(io, call);
       notifyCall(io, call, "voice:call:participants-updated", snapshot(call));
       respond(callback, { success: true, ...snapshot(call) });
     } catch (error) {
